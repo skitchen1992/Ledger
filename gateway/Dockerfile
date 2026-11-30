@@ -1,17 +1,14 @@
-# Gateway подключает модуль Ledger через `replace => ../ledger`, поэтому сборке
-# нужен именованный контекст `ledger` с исходниками соседнего модуля.
-# В docker-compose.yml он задан через build.additional_contexts, вручную:
-#   docker build --build-context ledger=./ledger -t gateway ./gateway
+# Gateway — HTTP API на порту 8080, gRPC-клиент Ledger (LEDGER_ADDR).
+# Сгенерированный код ledger/v1 лежит в модуле, соседний модуль сборке не нужен:
+#   docker build -t gateway ./gateway
 ARG GO_VERSION=1.24
 ARG ALPINE_VERSION=3.22
 
 FROM golang:${GO_VERSION}-alpine AS builder
-WORKDIR /src/gateway
+WORKDIR /src
 # Слой зависимостей пересобирается только при изменении go.mod/go.sum.
-COPY --from=ledger go.mod go.sum /src/ledger/
 COPY go.mod go.sum ./
 RUN go mod download
-COPY --from=ledger . /src/ledger/
 COPY . .
 RUN CGO_ENABLED=0 go build -trimpath -ldflags="-s -w" -o /out/gateway .
 

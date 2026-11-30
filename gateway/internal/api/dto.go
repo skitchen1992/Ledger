@@ -1,6 +1,6 @@
 package api
 
-import "github.com/skitchen1992/Ledger/ledger/service"
+import ledgerv1 "github.com/skitchen1992/Ledger/gateway/ledger/v1"
 
 // CreateTransactionRequest содержит клиентские поля расхода; ID назначает Ledger.
 type CreateTransactionRequest struct {
@@ -44,22 +44,28 @@ type BudgetResponse struct {
 	Limit    float64 `json:"limit"`
 }
 
-func (r CreateTransactionRequest) toTransaction() service.Transaction {
-	return service.Transaction{
+// readyResponse — тело успешного GET /ready.
+type readyResponse struct {
+	Status string `json:"status"`
+}
+
+func (r CreateTransactionRequest) toProto() *ledgerv1.CreateTransactionRequest {
+	return &ledgerv1.CreateTransactionRequest{
 		Amount: r.Amount, Category: r.Category, Description: r.Description, Date: r.Date,
 	}
 }
 
-func transactionResponse(tx service.Transaction) TransactionResponse {
+func transactionResponse(tx *ledgerv1.Transaction) TransactionResponse {
 	return TransactionResponse{
-		ID: tx.ID, Amount: tx.Amount, Category: tx.Category, Description: tx.Description, Date: tx.Date,
+		ID: int(tx.GetId()), Amount: tx.GetAmount(), Category: tx.GetCategory(),
+		Description: tx.GetDescription(), Date: tx.GetDate(),
 	}
 }
 
-func (r CreateBudgetRequest) toBudget() service.Budget {
-	return service.Budget{Category: r.Category, Limit: r.Limit}
+func (r CreateBudgetRequest) toProto() *ledgerv1.CreateBudgetRequest {
+	return &ledgerv1.CreateBudgetRequest{Category: r.Category, Limit: r.Limit}
 }
 
-func budgetResponse(b service.Budget) BudgetResponse {
-	return BudgetResponse{Category: b.Category, Limit: b.Limit}
+func budgetResponse(b *ledgerv1.Budget) BudgetResponse {
+	return BudgetResponse{Category: b.GetCategory(), Limit: b.GetLimit()}
 }

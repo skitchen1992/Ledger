@@ -1,19 +1,17 @@
-package api
+package grpcapi
 
 import (
 	"context"
 	"math/big"
-	"net/http"
 	"sort"
 	"strconv"
 	"sync"
 	"time"
 
 	"github.com/skitchen1992/Ledger/ledger/domain"
-	"github.com/skitchen1992/Ledger/ledger/service"
 )
 
-// HTTP tests exercise the production service; only persistence is in memory.
+// gRPC tests exercise the production service; only persistence is in memory.
 type memoryState struct {
 	mu           sync.Mutex
 	budgets      map[string]domain.Budget
@@ -24,11 +22,6 @@ type memoryState struct {
 type memoryRepository struct {
 	state  *memoryState
 	locked bool
-}
-
-func newTestHandler() http.Handler {
-	repository := newMemoryRepository()
-	return NewHandler(service.NewReporting(service.New(repository, repository, repository), repository, nil))
 }
 
 func newMemoryRepository() memoryRepository {

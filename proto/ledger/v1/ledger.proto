@@ -1,0 +1,99 @@
+syntax = "proto3";
+
+// Контракт между Gateway (gRPC-клиент) и Ledger (gRPC-сервер).
+// Код генерируется в оба модуля командой `make proto` с paths=source_relative:
+// ledger/ledger/v1 и gateway/ledger/v1. Каждый сервис импортирует свою копию;
+// путь из go_package задаёт только имя Go-пакета ledgerv1.
+package ledger.v1;
+
+import "google/protobuf/empty.proto";
+
+option go_package = "github.com/skitchen1992/Ledger/proto/ledger/v1;ledgerv1";
+
+// Transaction — сохранённый расход. ID назначает PostgreSQL.
+message Transaction {
+  int64 id = 1;
+  // Сумма в рублях: положительное конечное число, хранится без округления.
+  double amount = 2;
+  string category = 3;
+  string description = 4;
+  // Дата YYYY-MM-DD; для Gateway необязательна и может быть произвольной строкой.
+  string date = 5;
+}
+
+// Budget — лимит расходов категории в рублях.
+message Budget {
+  string category = 1;
+  double limit = 2;
+}
+
+message CreateTransactionRequest {
+  double amount = 1;
+  string category = 2;
+  string description = 3;
+  string date = 4;
+}
+
+// CreateBudgetRequest создаёт бюджет или обновляет лимит существующей категории.
+message CreateBudgetRequest {
+  string category = 1;
+  double limit = 2;
+}
+
+// Транзакции в порядке добавления (id ASC).
+message ListTransactionsResponse {
+  repeated Transaction transactions = 1;
+}
+
+// Бюджеты, упорядоченные по категории.
+message ListBudgetsResponse {
+  repeated Budget budgets = 1;
+}
+
+// Интервал отчёта YYYY-MM-DD, обе границы включаются.
+message ReportSummaryRequest {
+  string from = 1;
+  string to = 2;
+}
+
+// Суммы расходов по категориям за интервал.
+message ReportSummaryResponse {
+  map<string, double> totals = 1;
+}
+
+message ImportTransactionsRequest {
+  repeated CreateTransactionRequest transactions = 1;
+  // Размер пула воркеров 1…32; без значения Ledger использует 4.
+  optional int64 workers = 2;
+}
+
+// ImportError описывает отклонённый элемент пакета.
+message ImportError {
+  // Позиция элемента во входном массиве, с нуля.
+  int64 index = 1;
+  // Код google.golang.org/grpc/codes: InvalidArgument, FailedPrecondition или Internal.
+  uint32 code = 2;
+  // Публичный текст ошибки; причина внутренней ошибки пишется только в лог Ledger.
+  string message = 3;
+}
+
+message ImportTransactionsResponse {
+  int64 accepted = 1;
+  int64 rejected = 2;
+  // Отклонённые элементы по возрастанию index.
+  repeated ImportError errors = 3;
+}
+
+// LedgerService — бизнес-операции Ledger. Ошибки возвращаются статусами gRPC:
+// InvalidArgument — невалидные данные, FailedPrecondition — превышение бюджета,
+// DeadlineExceeded/Canceled — истёк дедлайн или отменён вызов, Internal — прочие сбои.
+service LedgerService {
+  rpc AddTransaction(CreateTransactionRequest) returns (Transaction);
+  rpc ListTransactions(google.protobuf.Empty) returns (ListTransactionsResponse);
+  rpc SetBudget(CreateBudgetRequest) returns (Budget);
+  rpc ListBudgets(google.protobuf.Empty) returns (ListBudgetsResponse);
+  rpc GetReportSummary(ReportSummaryRequest) returns (ReportSummaryResponse);
+  // Конкурентный импорт для POST /api/transactions/bulk. Отказы отдельных
+  // элементов входят в ответ; прерывание по дедлайну завершает вызов ошибкой.
+  rpc ImportTransactions(ImportTransactionsRequest) returns (ImportTransactionsResponse);
+}

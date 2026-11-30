@@ -1,5 +1,9 @@
 name: ledger
 
+# Стенд: db → migrate (Goose, одноразово) → ledger (gRPC :50051) → gateway (HTTP :8080).
+# Значения подставляются из окружения shell или файла .env (см. .env.example).
+x-database-url: &database-url postgres://${DB_USER:-postgres}:${DB_PASS:-postgres}@db:5432/${DB_NAME:-cashapp}?sslmode=disable
+
 services:
   db:
     image: postgres:17-alpine
@@ -16,30 +20,67 @@ services:
       interval: 2s
       timeout: 3s
       retries: 15
+    restart: unless-stopped
 
-  gateway:
+  # Применяет миграции Goose внутри сети Compose и завершается.
+  migrate:
     build:
-      context: ./gateway
-      additional_contexts:
-        ledger: ./ledger
-    ports:
-      - "8080:8080"
+      context: ./ledger
+      target: migrate
     environment:
-      DATABASE_URL: postgres://${DB_USER:-postgres}:${DB_PASS:-postgres}@db:5432/${DB_NAME:-cashapp}?sslmode=disable
-      REQUEST_TIMEOUT: ${REQUEST_TIMEOUT:-2s}
+      DATABASE_URL: *database-url
     depends_on:
       db:
         condition: service_healthy
+
+  ledger:
+    build: ./ledger
+    environment:
+      DATABASE_URL: *database-url
+      LEDGER_GRPC_PORT: ${LEDGER_GRPC_PORT:-50051}
+      SHUTDOWN_TIMEOUT: ${SHUTDOWN_TIMEOUT:-5s}
+    # Порт gRPC не публикуется: Gateway обращается к ledger внутри сети Compose.
+    depends_on:
+      db:
+        condition: service_healthy
+      migrate:
+        condition: service_completed_successfully
     healthcheck:
-      test: ["CMD", "wget", "-qO-", "http://localhost:8080/ping"]
+      test: ["CMD", "./ledger", "healthcheck"]
+      interval: 10s
+      timeout: 5s
+      retries: 3
+      start_period: 5s
+      start_interval: 1s
+    restart: unless-stopped
+
+  gateway:
+    build: ./gateway
+    ports:
+      - "${GATEWAY_PORT:-8080}:8080"
+    environment:
+      LEDGER_ADDR: ledger:${LEDGER_GRPC_PORT:-50051}
+      REQUEST_TIMEOUT: ${REQUEST_TIMEOUT:-2s}
+      SHUTDOWN_TIMEOUT: ${SHUTDOWN_TIMEOUT:-5s}
+    depends_on:
+      db:
+        condition: service_healthy
+      ledger:
+        condition: service_healthy
+    healthcheck:
+      test: ["CMD", "wget", "-qO-", "http://localhost:8080/ready"]
       interval: 10s
       timeout: 3s
       retries: 3
       start_period: 5s
       start_interval: 1s
+    restart: unless-stopped
 
+  # Кэш отчётов для необязательного HTTP Ledger (cmd/ledger-http) на хосте.
+  # В стенд по умолчанию не входит: docker compose up -d redis.
   redis:
     image: redis:7-alpine
+    profiles: ["cache"]
     ports:
       - "127.0.0.1:${REDIS_PORT:-6379}:6379"
     volumes:

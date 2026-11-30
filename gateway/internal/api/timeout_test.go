@@ -3,9 +3,7 @@ package api
 import (
 	"bufio"
 	"context"
-	"fmt"
 	"io"
-	"math/big"
 	"net"
 	"net/http"
 	"net/http/httptest"
@@ -15,75 +13,73 @@ import (
 	"testing"
 	"time"
 
-	"github.com/skitchen1992/Ledger/ledger/domain"
-	"github.com/skitchen1992/Ledger/ledger/service"
+	"google.golang.org/protobuf/proto"
 )
 
-func reportingHandler(repository memoryRepository) http.Handler {
-	return NewHandler(service.NewReporting(service.New(repository, repository, repository), repository, nil))
-}
-
-type waitingRepository struct {
-	memoryRepository
+// waitingLedger answers only when the call context ends, like a blocked query.
+type waitingLedger struct {
+	fakeLedger
 	started chan struct{}
 	active  atomic.Int32
 }
 
-func (r *waitingRepository) wait(ctx context.Context) error {
-	r.active.Add(1)
-	defer r.active.Add(-1)
-	select {
-	case r.started <- struct{}{}:
-	default:
+func newWaitingLedger() *waitingLedger {
+	ledger := &waitingLedger{started: make(chan struct{}, 1)}
+	ledger.respond = func(ctx context.Context, _ string, _ proto.Message) (proto.Message, error) {
+		ledger.active.Add(1)
+		defer ledger.active.Add(-1)
+		select {
+		case ledger.started <- struct{}{}:
+		default:
+		}
+		<-ctx.Done()
+		return nil, ctx.Err()
 	}
-	<-ctx.Done()
-	return fmt.Errorf("query canceled: %w", ctx.Err())
+	return ledger
 }
 
-func (r *waitingRepository) ListBudgets(ctx context.Context) ([]domain.Budget, error) {
-	return nil, r.wait(ctx)
+// waitIdle waits until server handlers notice the propagated cancellation.
+func (l *waitingLedger) waitIdle(t *testing.T) {
+	t.Helper()
+	deadline := time.Now().Add(time.Second)
+	for l.active.Load() != 0 {
+		if time.Now().After(deadline) {
+			t.Fatalf("%d Ledger calls still running after the response", l.active.Load())
+		}
+		time.Sleep(time.Millisecond)
+	}
 }
 
-func (r *waitingRepository) ListTransactions(ctx context.Context) ([]domain.Transaction, error) {
-	return nil, r.wait(ctx)
-}
-
-func (r *waitingRepository) WithinCategory(ctx context.Context, _ string, _ func(domain.BudgetRepository, domain.ExpenseRepository) error) error {
-	return r.wait(ctx)
-}
-
-func (r *waitingRepository) SumReportCategory(ctx context.Context, _, _, _ string) (*big.Rat, error) {
-	return nil, r.wait(ctx)
-}
-
-func TestAllAPIOperationsStopAtRequestTimeout(t *testing.T) {
+func TestAllAPIOperationsPropagateRequestTimeoutToLedger(t *testing.T) {
+	const timeout = 50 * time.Millisecond
 	for _, tc := range []struct{ method, path, body string }{
 		{http.MethodGet, "/api/budgets", ""},
 		{http.MethodGet, "/api/transactions", ""},
 		{http.MethodPost, "/api/budgets", `{"category":"еда","limit":100}`},
 		{http.MethodPost, "/api/transactions", `{"category":"еда","amount":1}`},
-		{http.MethodPost, "/api/transactions/bulk?workers=2", `[{"category":"еда","amount":1},{"category":"книги","amount":1},{"category":"еда","amount":2}]`},
+		{http.MethodPost, "/api/transactions/bulk?workers=2", `[{"category":"еда","amount":1},{"category":"книги","amount":1}]`},
 		{http.MethodGet, "/api/reports/summary?from=2026-11-01&to=2026-11-10", ""},
 	} {
 		t.Run(tc.method+" "+tc.path, func(t *testing.T) {
-			repository := &waitingRepository{memoryRepository: newMemoryRepository(), started: make(chan struct{}, 2)}
-			healthy := reportingHandler(repository.memoryRepository)
-			request(t, healthy, http.MethodPost, "/api/transactions", `{"category":"еда","amount":1,"date":"2026-11-01"}`, http.StatusCreated)
-			request(t, healthy, http.MethodPost, "/api/transactions", `{"category":"книги","amount":2,"date":"2026-11-10"}`, http.StatusCreated)
-			application := service.NewReporting(service.New(repository, repository, repository), repository, nil)
-			handler, err := NewHandlerWithTimeout(application, 20*time.Millisecond)
+			ledger := newWaitingLedger()
+			handler, err := NewHandlerWithTimeout(startLedger(t, &ledger.fakeLedger).conn, timeout)
 			if err != nil {
 				t.Fatal(err)
 			}
+			started := time.Now()
 			response := request(t, handler, tc.method, tc.path, tc.body, http.StatusGatewayTimeout)
 			assertJSONError(t, response, timeoutMessage)
-			if active := repository.active.Load(); active != 0 {
-				t.Errorf("%d queries still running after response", active)
+			if elapsed := time.Since(started); elapsed > time.Second {
+				t.Errorf("request took %s, want about %s", elapsed, timeout)
 			}
-			response = request(t, healthy, http.MethodGet, "/api/transactions", "", http.StatusOK)
-			if got := decodeResponse[[]transactionJSON](t, response); len(got) != 2 {
-				t.Errorf("timed out operation changed history: %+v", got)
+			calls := ledger.recorded()
+			if len(calls) != 1 {
+				t.Fatalf("Ledger calls = %v, want one", callMethods(calls))
 			}
+			if call := calls[0]; !call.hasDeadline || call.deadline.Sub(call.received) > timeout {
+				t.Errorf("Ledger call deadline = %v (set=%t), want at most %s after the call", call.deadline.Sub(call.received), call.hasDeadline, timeout)
+			}
+			ledger.waitIdle(t)
 		})
 	}
 }
@@ -91,8 +87,8 @@ func TestAllAPIOperationsStopAtRequestTimeout(t *testing.T) {
 func TestRequestUsesEarlierParentDeadlineAndCancellation(t *testing.T) {
 	for _, mode := range []string{"deadline", "cancel"} {
 		t.Run(mode, func(t *testing.T) {
-			repository := &waitingRepository{memoryRepository: newMemoryRepository(), started: make(chan struct{}, 1)}
-			application := service.NewReporting(service.New(repository, repository, repository), repository, nil)
+			ledger := newWaitingLedger()
+			handler := NewHandler(startLedger(t, &ledger.fakeLedger).conn)
 			var ctx context.Context
 			var cancel context.CancelFunc
 			if mode == "deadline" {
@@ -105,12 +101,12 @@ func TestRequestUsesEarlierParentDeadlineAndCancellation(t *testing.T) {
 			finished := make(chan struct{})
 			go func() {
 				defer close(finished)
-				NewHandler(application).ServeHTTP(response, httptest.NewRequest(http.MethodGet, "/api/transactions", nil).WithContext(ctx))
+				handler.ServeHTTP(response, httptest.NewRequest(http.MethodGet, "/api/transactions", nil).WithContext(ctx))
 			}()
 			select {
-			case <-repository.started:
+			case <-ledger.started:
 			case <-time.After(time.Second):
-				t.Fatal("query did not start")
+				t.Fatal("Ledger call did not start")
 			}
 			if mode == "cancel" {
 				cancel()
@@ -124,9 +120,7 @@ func TestRequestUsesEarlierParentDeadlineAndCancellation(t *testing.T) {
 				t.Errorf("status = %d, want 504: %s", response.Code, response.Body.String())
 			}
 			assertJSONError(t, response, timeoutMessage)
-			if active := repository.active.Load(); active != 0 {
-				t.Errorf("%d queries still running after cancellation", active)
-			}
+			ledger.waitIdle(t)
 		})
 	}
 }
@@ -150,10 +144,9 @@ func TestMiddlewareDiscardsPartialResponseAndWaitsForHandler(t *testing.T) {
 	}
 }
 
-func TestSlowRequestBodyTimesOutWithoutMutatingLedger(t *testing.T) {
-	repository := newMemoryRepository()
-	application := service.NewReporting(service.New(repository, repository, repository), repository, nil)
-	handler, err := NewHandlerWithTimeout(application, 20*time.Millisecond)
+func TestSlowRequestBodyTimesOutWithoutCallingLedger(t *testing.T) {
+	fake := &fakeLedger{}
+	handler, err := NewHandlerWithTimeout(startLedger(t, fake).conn, 20*time.Millisecond)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -183,10 +176,7 @@ func TestSlowRequestBodyTimesOutWithoutMutatingLedger(t *testing.T) {
 	if response.StatusCode != http.StatusGatewayTimeout || string(body) != `{"error":"request timed out or canceled"}`+"\n" {
 		t.Errorf("slow body response = %d %s, want 504 timeout JSON", response.StatusCode, body)
 	}
-	history := request(t, reportingHandler(repository), http.MethodGet, "/api/transactions", "", http.StatusOK)
-	if got := decodeResponse[[]transactionJSON](t, history); len(got) != 0 {
-		t.Errorf("slow invalid body changed history: %+v", got)
-	}
+	assertNoLedgerCalls(t, fake)
 }
 
 func TestTimeoutConstructorRejectsNonPositiveDurations(t *testing.T) {
@@ -232,16 +222,5 @@ func TestSuccessfulRequestDeadlineDoesNotAffectReusedConnection(t *testing.T) {
 		if attempt == 0 {
 			<-time.After(timeout + 50*time.Millisecond)
 		}
-	}
-}
-
-func TestServiceCancellationErrorsUseTimeoutResponse(t *testing.T) {
-	for _, cause := range []error{context.Canceled, context.DeadlineExceeded} {
-		t.Run(cause.Error(), func(t *testing.T) {
-			repository := newMemoryRepository()
-			repository.state.err = fmt.Errorf("repository: %w", cause)
-			response := request(t, reportingHandler(repository), http.MethodGet, "/api/budgets", "", http.StatusGatewayTimeout)
-			assertJSONError(t, response, timeoutMessage)
-		})
 	}
 }

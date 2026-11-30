@@ -1,54 +1,39 @@
 package api
 
 import (
-	"errors"
+	"context"
 	"net/http"
 	"reflect"
 	"testing"
+
+	ledgerv1 "github.com/skitchen1992/Ledger/gateway/ledger/v1"
+	"google.golang.org/grpc/codes"
+	"google.golang.org/grpc/status"
+	"google.golang.org/protobuf/proto"
 )
 
-func TestReportSummaryIncludesBothDatesAndPreservesGatewayHistory(t *testing.T) {
-	handler := newTestHandler()
-	for _, body := range []string{
-		`{"category":"еда","amount":0.1,"date":"2026-11-01"}`,
-		`{"category":"еда","amount":0.2,"date":"2026-11-10"}`,
-		`{"category":"транспорт","amount":789,"date":"2026-11-05"}`,
-		`{"category":"еда","amount":100,"date":"2026-10-31"}`,
-		`{"category":"еда","amount":200,"date":"2026-11-11"}`,
-		`{"category":"еда","amount":300}`,
-		`{"category":"еда","amount":400,"date":"любая дата"}`,
-		`{"category":"еда","amount":500,"date":"2026-11-00"}`,
-	} {
-		request(t, handler, http.MethodPost, "/api/transactions", body, http.StatusCreated)
-	}
-	response := request(t, handler, http.MethodGet, "/api/reports/summary?from=2026-11-01&to=2026-11-10", "", http.StatusOK)
+func TestReportSummaryPassesIntervalAndReturnsTotals(t *testing.T) {
+	fake := &fakeLedger{respond: func(context.Context, string, proto.Message) (proto.Message, error) {
+		return &ledgerv1.ReportSummaryResponse{Totals: map[string]float64{"еда": 0.3, "транспорт": 789}}, nil
+	}}
+	response := request(t, newGateway(t, fake), http.MethodGet, "/api/reports/summary?from=2026-11-01&to=2026-11-10", "", http.StatusOK)
 	if got, want := decodeResponse[map[string]float64](t, response), (map[string]float64{"еда": 0.3, "транспорт": 789}); !reflect.DeepEqual(got, want) {
 		t.Errorf("summary = %v, want %v", got, want)
 	}
-	response = request(t, handler, http.MethodGet, "/api/reports/summary?from=2026-11-10&to=2026-11-10", "", http.StatusOK)
-	if got, want := decodeResponse[map[string]float64](t, response), (map[string]float64{"еда": 0.2}); !reflect.DeepEqual(got, want) {
-		t.Errorf("single day summary = %v, want %v", got, want)
-	}
-	response = request(t, handler, http.MethodGet, "/api/transactions", "", http.StatusOK)
-	if history := decodeResponse[[]transactionJSON](t, response); len(history) != 8 {
-		t.Fatalf("report changed history: got %d transactions, want 8", len(history))
+	call := onlyCall(t, fake, "GetReportSummary")
+	if want := (&ledgerv1.ReportSummaryRequest{From: "2026-11-01", To: "2026-11-10"}); !proto.Equal(call.request, want) {
+		t.Errorf("GetReportSummary request = %v, want %v", call.request, want)
 	}
 }
 
-func TestReportSummaryEmptyAndRepositoryFailure(t *testing.T) {
-	repository := newMemoryRepository()
-	handler := reportingHandler(repository)
-	response := request(t, handler, http.MethodGet, "/api/reports/summary?from=2026-11-01&to=2026-11-10", "", http.StatusOK)
+func TestReportSummaryWithoutExpensesIsEmptyObject(t *testing.T) {
+	response := request(t, newTestHandler(t), http.MethodGet, "/api/reports/summary?from=2026-11-01&to=2026-11-10", "", http.StatusOK)
 	if got := response.Body.String(); got != "{}\n" {
 		t.Fatalf("empty summary = %q, want {}", got)
 	}
-	repository.state.err = errors.New("SQL failed")
-	response = request(t, handler, http.MethodGet, "/api/reports/summary?from=2026-11-01&to=2026-11-10", "", http.StatusInternalServerError)
-	assertJSONError(t, response, "internal server error")
 }
 
 func TestReportSummaryValidatesDatesAndMethods(t *testing.T) {
-	handler := newTestHandler()
 	for _, tc := range []struct {
 		name, query, wantError string
 	}{
@@ -58,13 +43,22 @@ func TestReportSummaryValidatesDatesAndMethods(t *testing.T) {
 		{name: "impossible from", query: "from=2026-02-30&to=2026-11-10", wantError: "from must be a valid YYYY-MM-DD date"},
 		{name: "invalid to", query: "from=2026-11-01&to=tomorrow", wantError: "to must be a valid YYYY-MM-DD date"},
 		{name: "year zero", query: "from=0000-01-01&to=2026-11-10", wantError: "from must be a valid YYYY-MM-DD date"},
-		{name: "reverse interval", query: "from=2026-11-10&to=2026-11-01", wantError: "invalid input: from must not be after to"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			response := request(t, handler, http.MethodGet, "/api/reports/summary?"+tc.query, "", http.StatusBadRequest)
+			fake := &fakeLedger{}
+			response := request(t, newGateway(t, fake), http.MethodGet, "/api/reports/summary?"+tc.query, "", http.StatusBadRequest)
 			assertJSONError(t, response, tc.wantError)
+			assertNoLedgerCalls(t, fake)
 		})
 	}
+	t.Run("reverse interval checked by Ledger", func(t *testing.T) {
+		fake := &fakeLedger{respond: func(context.Context, string, proto.Message) (proto.Message, error) {
+			return nil, status.Error(codes.InvalidArgument, "invalid input: from must not be after to")
+		}}
+		response := request(t, newGateway(t, fake), http.MethodGet, "/api/reports/summary?from=2026-11-10&to=2026-11-01", "", http.StatusBadRequest)
+		assertJSONError(t, response, "invalid input: from must not be after to")
+	})
+	handler := newTestHandler(t)
 	for _, method := range []string{http.MethodPost, http.MethodPut, http.MethodPatch, http.MethodDelete, http.MethodHead, http.MethodOptions} {
 		t.Run(method, func(t *testing.T) {
 			response := request(t, handler, method, "/api/reports/summary", "", http.StatusMethodNotAllowed)

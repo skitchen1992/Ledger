@@ -2,31 +2,50 @@ package api
 
 import (
 	"context"
-	"errors"
 	"fmt"
 	"log"
 	"net/http"
 	"strconv"
 	"time"
 
-	"github.com/skitchen1992/Ledger/ledger/service"
+	ledgerv1 "github.com/skitchen1992/Ledger/gateway/ledger/v1"
+	"google.golang.org/grpc"
+	"google.golang.org/grpc/codes"
+	healthpb "google.golang.org/grpc/health/grpc_health_v1"
+	"google.golang.org/grpc/status"
+	"google.golang.org/protobuf/proto"
+	"google.golang.org/protobuf/types/known/emptypb"
+)
+
+const (
+	// maxImportWorkers is only used in the error text for a non-integer `workers`;
+	// Ledger validates the range 1…32 and chooses the default pool size.
+	maxImportWorkers = 32
+	// readyCheckTimeout limits the Ledger health check of GET /ready.
+	readyCheckTimeout = time.Second
 )
 
 type handler struct {
-	service service.ReportingService
+	ledger ledgerv1.LedgerServiceClient
+	health healthpb.HealthClient
 }
 
-// NewHandler создаёт HTTP-маршруты над готовым сервисом Ledger.
-func NewHandler(s service.ReportingService) http.Handler {
-	return loggingMiddleware(timeoutMiddleware(&handler{service: s}, DefaultRequestTimeout))
+// NewHandler создаёт HTTP-маршруты над gRPC-соединением с Ledger.
+func NewHandler(ledger grpc.ClientConnInterface) http.Handler {
+	return loggingMiddleware(timeoutMiddleware(newRoutes(ledger), DefaultRequestTimeout))
 }
 
 // NewHandlerWithTimeout задаёт положительный таймаут для всех маршрутов.
-func NewHandlerWithTimeout(s service.ReportingService, timeout time.Duration) (http.Handler, error) {
+// Контекст с этим дедлайном передаётся в каждый gRPC-вызов Ledger.
+func NewHandlerWithTimeout(ledger grpc.ClientConnInterface, timeout time.Duration) (http.Handler, error) {
 	if timeout <= 0 {
 		return nil, fmt.Errorf("request timeout must be positive")
 	}
-	return loggingMiddleware(timeoutMiddleware(&handler{service: s}, timeout)), nil
+	return loggingMiddleware(timeoutMiddleware(newRoutes(ledger), timeout)), nil
+}
+
+func newRoutes(ledger grpc.ClientConnInterface) *handler {
+	return &handler{ledger: ledgerv1.NewLedgerServiceClient(ledger), health: healthpb.NewHealthClient(ledger)}
 }
 
 func (h *handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
@@ -37,6 +56,12 @@ func (h *handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 		writeJSON(w, r, http.StatusOK, "pong")
+	case "/ready":
+		if r.Method != http.MethodGet {
+			methodNotAllowed(w, r, "GET")
+			return
+		}
+		h.ready(w, r)
 	case "/api/transactions":
 		switch r.Method {
 		case http.MethodGet:
@@ -72,6 +97,26 @@ func (h *handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	}
 }
 
+// ready reports whether Ledger answers the gRPC health check with SERVING.
+// /ping stays a liveness check that does not depend on Ledger. The check has
+// its own short timeout so that an unreachable Ledger gives 503, not 504.
+func (h *handler) ready(w http.ResponseWriter, r *http.Request) {
+	ctx, cancel := context.WithTimeout(r.Context(), readyCheckTimeout)
+	defer cancel()
+	response, err := h.health.Check(ctx, &healthpb.HealthCheckRequest{
+		Service: ledgerv1.LedgerService_ServiceDesc.ServiceName,
+	})
+	if err == nil && response.GetStatus() == healthpb.HealthCheckResponse_SERVING {
+		writeJSON(w, r, http.StatusOK, readyResponse{Status: "ready"})
+		return
+	}
+	if err == nil {
+		err = fmt.Errorf("LedgerService status is %s", response.GetStatus())
+	}
+	log.Printf("readiness: Ledger is not ready: %v", err)
+	writeError(w, r, http.StatusServiceUnavailable, "ledger is not ready")
+}
+
 func (h *handler) reportSummary(w http.ResponseWriter, r *http.Request) {
 	query := r.URL.Query()
 	from, to := query.Get("from"), query.Get("to")
@@ -82,16 +127,16 @@ func (h *handler) reportSummary(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 	}
-	summary, err := h.service.GetReportSummary(r.Context(), from, to)
+	summary, err := h.ledger.GetReportSummary(r.Context(), &ledgerv1.ReportSummaryRequest{From: from, To: to})
 	if err != nil {
-		writeServiceError(w, r, err)
+		writeLedgerError(w, r, err)
 		return
 	}
-	amounts := make(map[string]float64, len(summary.Categories))
-	for _, total := range summary.Categories {
-		amounts[total.Category] = total.Amount
+	totals := summary.GetTotals()
+	if totals == nil {
+		totals = map[string]float64{}
 	}
-	writeJSON(w, r, http.StatusOK, amounts)
+	writeJSON(w, r, http.StatusOK, totals)
 }
 
 func methodNotAllowed(w http.ResponseWriter, r *http.Request, allow string) {
@@ -105,72 +150,65 @@ func (h *handler) createTransaction(w http.ResponseWriter, r *http.Request) {
 		writeDecodeError(w, r, err)
 		return
 	}
-	tx, err := h.service.CreateTransaction(r.Context(), request.toTransaction())
+	tx, err := h.ledger.AddTransaction(r.Context(), request.toProto())
 	if err != nil {
-		writeServiceError(w, r, err)
+		writeLedgerError(w, r, err)
 		return
 	}
 	writeJSON(w, r, http.StatusCreated, transactionResponse(tx))
 }
 
-// importTransactions decodes the whole array before the first write. The status
+// importTransactions decodes the whole array before calling Ledger. The status
 // is 200 even when elements are rejected; an interrupted import returns 504.
 func (h *handler) importTransactions(w http.ResponseWriter, r *http.Request) {
-	workers := service.DefaultImportWorkers
+	request := &ledgerv1.ImportTransactionsRequest{}
 	if query := r.URL.Query(); query.Has("workers") {
 		value, err := strconv.Atoi(query.Get("workers"))
 		if err != nil {
 			writeError(w, r, http.StatusBadRequest,
-				fmt.Sprintf("workers must be an integer between 1 and %d", service.MaxImportWorkers))
+				fmt.Sprintf("workers must be an integer between 1 and %d", maxImportWorkers))
 			return
 		}
-		workers = value
+		request.Workers = proto.Int64(int64(value))
 	}
-	var requests []CreateTransactionRequest
-	if err := decodeJSON(r.Body, &requests); err != nil {
+	var transactions []CreateTransactionRequest
+	if err := decodeJSON(r.Body, &transactions); err != nil {
 		writeDecodeError(w, r, err)
 		return
 	}
-	if requests == nil {
+	if transactions == nil {
 		writeError(w, r, http.StatusBadRequest, "invalid JSON: request body must be an array of transactions")
 		return
 	}
-	transactions := make([]service.Transaction, 0, len(requests))
-	for _, request := range requests {
-		transactions = append(transactions, request.toTransaction())
+	request.Transactions = make([]*ledgerv1.CreateTransactionRequest, 0, len(transactions))
+	for _, transaction := range transactions {
+		request.Transactions = append(request.Transactions, transaction.toProto())
 	}
-	summary, err := h.service.ImportTransactions(r.Context(), transactions, workers)
+	summary, err := h.ledger.ImportTransactions(r.Context(), request)
 	if err != nil {
-		if errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) {
-			log.Printf("bulk import interrupted: accepted=%d rejected=%d unprocessed=%d: %v",
-				summary.Accepted, summary.Rejected, int64(len(transactions))-summary.Accepted-summary.Rejected, err)
-		}
-		writeServiceError(w, r, err)
+		writeLedgerError(w, r, err)
 		return
 	}
 	response := BulkImportResponse{
-		Accepted: summary.Accepted,
-		Rejected: summary.Rejected,
-		Errors:   make([]BulkImportError, 0, len(summary.Errors)),
+		Accepted: summary.GetAccepted(),
+		Rejected: summary.GetRejected(),
+		Errors:   make([]BulkImportError, 0, len(summary.GetErrors())),
 	}
-	for _, importError := range summary.Errors {
-		status, message := serviceErrorResponse(importError.Err)
-		if status == http.StatusInternalServerError {
-			log.Printf("handle %s %s element %d: %v", r.Method, r.URL.Path, importError.Index, importError.Err)
-		}
-		response.Errors = append(response.Errors, BulkImportError{Index: importError.Index, Error: message})
+	for _, importError := range summary.GetErrors() {
+		_, message := ledgerErrorResponse(codes.Code(importError.GetCode()), importError.GetMessage())
+		response.Errors = append(response.Errors, BulkImportError{Index: int(importError.GetIndex()), Error: message})
 	}
 	writeJSON(w, r, http.StatusOK, response)
 }
 
 func (h *handler) listTransactions(w http.ResponseWriter, r *http.Request) {
-	transactions, err := h.service.ListTransactions(r.Context())
+	list, err := h.ledger.ListTransactions(r.Context(), &emptypb.Empty{})
 	if err != nil {
-		writeServiceError(w, r, err)
+		writeLedgerError(w, r, err)
 		return
 	}
-	response := make([]TransactionResponse, 0, len(transactions))
-	for _, tx := range transactions {
+	response := make([]TransactionResponse, 0, len(list.GetTransactions()))
+	for _, tx := range list.GetTransactions() {
 		response = append(response, transactionResponse(tx))
 	}
 	writeJSON(w, r, http.StatusOK, response)
@@ -182,48 +220,50 @@ func (h *handler) createBudget(w http.ResponseWriter, r *http.Request) {
 		writeDecodeError(w, r, err)
 		return
 	}
-	b := request.toBudget()
-	if err := h.service.SetBudget(r.Context(), b); err != nil {
-		writeServiceError(w, r, err)
+	budget, err := h.ledger.SetBudget(r.Context(), request.toProto())
+	if err != nil {
+		writeLedgerError(w, r, err)
 		return
 	}
-	writeJSON(w, r, http.StatusCreated, budgetResponse(b))
+	writeJSON(w, r, http.StatusCreated, budgetResponse(budget))
 }
 
 func (h *handler) listBudgets(w http.ResponseWriter, r *http.Request) {
-	budgets, err := h.service.ListBudgets(r.Context())
+	list, err := h.ledger.ListBudgets(r.Context(), &emptypb.Empty{})
 	if err != nil {
-		writeServiceError(w, r, err)
+		writeLedgerError(w, r, err)
 		return
 	}
-	response := make([]BudgetResponse, 0, len(budgets))
-	for _, b := range budgets {
-		response = append(response, budgetResponse(b))
+	response := make([]BudgetResponse, 0, len(list.GetBudgets()))
+	for _, budget := range list.GetBudgets() {
+		response = append(response, budgetResponse(budget))
 	}
 	writeJSON(w, r, http.StatusOK, response)
 }
 
-func writeServiceError(w http.ResponseWriter, r *http.Request, err error) {
-	switch status, message := serviceErrorResponse(err); status {
+// writeLedgerError translates the gRPC status of a failed Ledger call.
+func writeLedgerError(w http.ResponseWriter, r *http.Request, err error) {
+	ledgerStatus := status.Convert(err)
+	switch code, message := ledgerErrorResponse(ledgerStatus.Code(), ledgerStatus.Message()); code {
 	case http.StatusGatewayTimeout:
 		writeTimeoutError(w, r)
 	case http.StatusInternalServerError:
 		writeInternalError(w, r, err)
 	default:
-		writeError(w, r, status, message)
+		writeError(w, r, code, message)
 	}
 }
 
-// serviceErrorResponse maps a service error to its public status and message;
+// ledgerErrorResponse maps a gRPC code to the public HTTP status and message;
 // bulk import uses the same messages for rejected elements.
-func serviceErrorResponse(err error) (int, string) {
-	switch {
-	case errors.Is(err, context.Canceled), errors.Is(err, context.DeadlineExceeded):
-		return http.StatusGatewayTimeout, timeoutMessage
-	case errors.Is(err, service.ErrBudgetExceeded):
+func ledgerErrorResponse(code codes.Code, message string) (int, string) {
+	switch code {
+	case codes.InvalidArgument:
+		return http.StatusBadRequest, message
+	case codes.FailedPrecondition, codes.Aborted:
 		return http.StatusConflict, "budget exceeded"
-	case errors.Is(err, service.ErrInvalidInput):
-		return http.StatusBadRequest, err.Error()
+	case codes.DeadlineExceeded, codes.Canceled:
+		return http.StatusGatewayTimeout, timeoutMessage
 	default:
 		return http.StatusInternalServerError, "internal server error"
 	}
