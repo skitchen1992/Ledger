@@ -1,11 +1,13 @@
-# Gateway и Ledger
+# Gateway, Ledger и Auth
 
 Учебный проект на Go. **Ledger** — отдельный процесс с gRPC-сервером (порт 50051):
 бюджеты, расходы, проверка бюджета, конкурентный отчёт и пакетный импорт поверх
-PostgreSQL. **Gateway** — HTTP API на порту 8080 и gRPC-клиент: каждый
-HTTP-эндпоинт вызывает Ledger по gRPC, а прежние HTTP-контракты не меняются.
-Вся конфигурация задаётся переменными окружения, управление — через `Makefile`,
-стенд `db + migrate + ledger + gateway` поднимается одной командой в Docker Compose.
+PostgreSQL. **Auth** — gRPC-сервер (порт 50052): регистрация и логин пользователей,
+выдача JWT. **Gateway** — HTTP API на порту 8080 и gRPC-клиент обоих сервисов:
+проверяет JWT на прикладных эндпоинтах и вызывает Ledger по gRPC, а прежние
+HTTP-контракты не меняются. Вся конфигурация задаётся переменными окружения,
+управление — через `Makefile`, стенд `db + migrate + auth-migrate + ledger + auth + gateway`
+поднимается одной командой в Docker Compose.
 
 ## Быстрый старт
 
@@ -13,19 +15,29 @@ HTTP-эндпоинт вызывает Ledger по gRPC, а прежние HTTP-
 
 ```sh
 cp .env.example .env     # заполнить значения
-make migrate-up          # применить миграции к локальной БД/compose
-make compose-up          # поднять db + gateway + ledger
+openssl rand -hex 32     # вставить результат в строку JWT_SECRET= файла .env
+make migrate-up          # применить миграции Ledger и Auth к локальной БД/compose
+make compose-up          # поднять db + ledger + auth + gateway
 # проверки:
 curl http://localhost:8080/ping
-curl http://localhost:8080/api/transactions
+curl -X POST http://localhost:8080/api/auth/register \
+  -H 'Content-Type: application/json' -d '{"username":"alice","password":"correct horse"}'
+TOKEN=$(curl -s -X POST http://localhost:8080/api/auth/login \
+  -H 'Content-Type: application/json' -d '{"username":"alice","password":"correct horse"}' \
+  | sed -E 's/.*"access_token":"([^"]+)".*/\1/')
+curl -H "Authorization: Bearer $TOKEN" http://localhost:8080/api/transactions
 ```
 
-`make migrate-up` поднимает контейнер `db`, ждёт его healthcheck и применяет
-миграции Goose к `DATABASE_URL` из `.env` (база Compose через `localhost:5432`).
+`JWT_SECRET` обязателен: без него `docker compose` (а значит, и цели `make`,
+которые его вызывают) останавливается с подсказкой. `make migrate-up` поднимает
+контейнер `db`, ждёт его healthcheck и применяет миграции Goose Ledger и Auth
+к `DATABASE_URL` из `.env` (база Compose через `localhost:5432`).
 `make compose-up` собирает образы и ждёт, пока все сервисы станут `healthy`.
-Перед стартом Ledger одноразовый сервис `migrate` ещё раз выполняет `goose up`
-внутри сети Compose, поэтому на новой машине достаточно `make compose-up`.
-Ожидаются `"pong"` и JSON-массив транзакций (`[]` для пустой базы).
+Перед стартом Ledger и Auth одноразовые сервисы `migrate` и `auth-migrate` ещё раз
+выполняют `goose up` внутри сети Compose, поэтому на новой машине достаточно
+`make compose-up`. Ожидаются `"pong"`, `201` с `{"id":…,"username":"alice"}`
+и JSON-массив транзакций (`[]` для пустой базы). Без заголовка `Authorization`
+прикладные эндпоинты отвечают `401` — см. [Аутентификация](#аутентификация-auth-и-jwt).
 Список целей — `make help`; остановка — `make compose-down`.
 Пошаговый запуск на виртуальной машине: [gateway/README_DEPLOY.md](gateway/README_DEPLOY.md).
 
@@ -33,11 +45,15 @@ curl http://localhost:8080/api/transactions
 
 ```text
 HTTP-клиент ──HTTP :8080──▶ Gateway ──gRPC :50051──▶ Ledger ──SQL──▶ PostgreSQL
-                            (DTO, таймаут,            (валидация, бюджет,
-                             коды gRPC → HTTP)         отчёт, импорт)
+(Bearer JWT)                (JWT, DTO,                (валидация, бюджет,     ▲
+                             таймаут,                  отчёт, импорт)         │
+                             коды gRPC → HTTP)                                │
+                               └─────gRPC :50052──▶ Auth ──SQL (users)───────┘
+                                                    (bcrypt, выдача JWT)
 ```
 
-- `proto/ledger/v1/ledger.proto` — контракт `LedgerService` и сообщения.
+- `proto/ledger/v1/ledger.proto` — контракт `LedgerService` и сообщения;
+  `proto/auth/v1/auth.proto` — контракт `AuthService` (регистрация и логин).
 - `ledger/` — модуль Ledger:
   - `domain/`, `service/`, `internal/repository/pg/` — сущности, бизнес-логика
     и SQL-репозитории (не менялись при переходе на gRPC);
@@ -51,15 +67,23 @@ HTTP-клиент ──HTTP :8080──▶ Gateway ──gRPC :50051──▶ L
     прежний HTTP Ledger на 8081 со строгой валидацией и Redis-кэшем отчёта;
   - `migrations/` — SQL-миграции Goose;
   - `ledger.go` — прежнее хранилище в памяти с сохранённым API.
-- `gateway/` — модуль Gateway: `main.go` (запуск, gRPC-клиент, корректное
-  завершение), `internal/api/` (маршруты, DTO, middleware, маппинг ошибок),
-  `ledger/v1/` — собственная копия сгенерированного кода.
+- `auth/` — модуль Auth (подробнее — [auth/README.md](auth/README.md)):
+  - `domain/` — пользователь, правила логина и пароля, контракт репозитория;
+  - `service/` — регистрация и логин: нормализация логина, хеш bcrypt, выдача токена;
+  - `internal/token/` — подпись JWT (HS256); `internal/repository/pg/` — таблица `users`;
+  - `internal/grpcapi/` — `AuthServiceServer` и перевод ошибок в коды gRPC;
+  - `cmd/auth/` — gRPC-сервер на `0.0.0.0:$AUTH_GRPC_PORT` с health-сервисом
+    и командой `auth healthcheck`; `migrations/` — SQL-миграции Goose;
+  - `auth/v1/` — сгенерированный код protobuf/gRPC.
+- `gateway/` — модуль Gateway: `main.go` (запуск, gRPC-клиенты Ledger и Auth,
+  корректное завершение), `internal/api/` (маршруты, DTO, проверка JWT, middleware,
+  маппинг ошибок), `ledger/v1/` и `auth/v1/` — собственные копии сгенерированного кода.
 - `docker-compose.yml`, `Makefile`, `.env.example` — стенд и управление.
 
-Модули `gateway/` и `ledger/` имеют отдельные `go.mod`, корневого модуля нет.
-Gateway больше не импортирует модуль Ledger: вход в бизнес-логику — только
-gRPC-клиент. Каждый сервис импортирует свой локальный сгенерированный пакет
-`ledgerv1`, поэтому общий модуль для кода protobuf не нужен.
+Модули `gateway/`, `ledger/` и `auth/` имеют отдельные `go.mod`, корневого модуля нет.
+Gateway не импортирует модули Ledger и Auth: вход в них — только gRPC-клиенты.
+Каждый сервис импортирует свои локальные сгенерированные пакеты `ledgerv1`
+и `authv1`, поэтому общий модуль для кода protobuf не нужен.
 
 Ledger обслуживает Gateway через `app.New(ctx)`: PostgreSQL без Redis
 и прежняя совместимая валидация Gateway (необязательная и произвольная дата,
@@ -85,18 +109,25 @@ description, date}`, `Budget{category, limit}`; суммы — `double`, дат�
 тоже шёл через gRPC: пул воркеров остаётся в Ledger. Отказ отдельного элемента
 возвращается в ответе (`index`, `code`, `message`), а не ошибкой всего вызова.
 
+`AuthService` в `proto/auth/v1/auth.proto`:
+
+| RPC | Запрос → ответ | HTTP-эндпоинт Gateway |
+| --- | --- | --- |
+| `Register` | `RegisterRequest{username, password}` → `RegisterResponse{user_id, username}` | `POST /api/auth/register` |
+| `Login` | `LoginRequest{username, password}` → `LoginResponse{access_token, token_type, expires_in}` | `POST /api/auth/login` |
+
 Генерация требует `protoc` и плагинов Go:
 
 ```sh
 brew install protobuf              # macOS; Ubuntu: sudo apt install -y protobuf-compiler
 make proto-tools                   # go install protoc-gen-go v1.36.12 и protoc-gen-go-grpc v1.6.2
-make proto                         # код в ledger/ledger/v1 и gateway/ledger/v1
+make proto                         # код в ledger/ledger/v1, auth/auth/v1, gateway/{ledger,auth}/v1
 ```
 
 `make proto-tools` закрепляет версии, которыми сгенерирован код в репозитории
 (`go install …@latest` из задания ставит самые новые). Плагины ставятся
 в `$(go env GOPATH)/bin`; `make proto` добавляет этот каталог в `PATH`.
-Цель выполняет две команды `protoc`:
+Цель выполняет три команды `protoc`:
 
 ```sh
 # генерация в пакет ledger
@@ -105,17 +136,24 @@ protoc -I ./proto \
   --go-grpc_out=./ledger --go-grpc_opt=paths=source_relative \
   proto/ledger/v1/ledger.proto
 
-# генерация в пакет gateway
+# генерация в пакет auth
+protoc -I ./proto \
+  --go_out=./auth --go_opt=paths=source_relative \
+  --go-grpc_out=./auth --go-grpc_opt=paths=source_relative \
+  proto/auth/v1/auth.proto
+
+# генерация обоих контрактов в пакет gateway
 protoc -I ./proto \
   --go_out=./gateway --go_opt=paths=source_relative \
   --go-grpc_out=./gateway --go-grpc_opt=paths=source_relative \
-  proto/ledger/v1/ledger.proto
+  proto/ledger/v1/ledger.proto proto/auth/v1/auth.proto
 ```
 
 С `paths=source_relative` файл `ledger/v1/ledger.proto` превращается
-в `<модуль>/ledger/v1/ledger.pb.go` и `ledger_grpc.pb.go` (пакет `ledgerv1`).
+в `<модуль>/ledger/v1/ledger.pb.go` и `ledger_grpc.pb.go` (пакет `ledgerv1`),
+`auth/v1/auth.proto` — в `<модуль>/auth/v1/auth.pb.go` и `auth_grpc.pb.go` (пакет `authv1`).
 Сгенерированный код хранится в git; после изменения `.proto` выполните
-`make proto` и закоммитьте обе копии.
+`make proto` и закоммитьте все копии.
 
 ### Ошибки: домен → gRPC → HTTP
 
@@ -127,9 +165,67 @@ protoc -I ./proto \
 | Ошибка БД и прочие сбои | `Internal`, `internal server error` (причина — в логе Ledger) | `500`, `internal server error` |
 | Ledger недоступен | `Unavailable` | `500`; `GET /ready` — `503` |
 
+Ошибки Auth переводятся так же: `InvalidArgument` (невалидный логин или пароль) — `400`
+с текстом ошибки, `AlreadyExists` — `409 user already exists`, `Unauthenticated` —
+`401 invalid username or password`, `DeadlineExceeded`/`Canceled` — `504`,
+остальные (включая недоступный Auth) — `500`. Запрос к прикладному эндпоинту без
+действительного токена Gateway отклоняет сам с `401` (см. ниже), не вызывая Ledger.
+
 Ошибки JSON в теле запроса (`400 invalid JSON: …`), неверный формат дат отчёта
-и нечисловой `workers` Gateway отклоняет сам, не вызывая Ledger. Формат ошибок
+и нечисловой `workers` Gateway отклоняет сам, не вызывая Ledger или Auth. Формат ошибок
 прежний: `{"error":"…"}`.
+
+## Аутентификация (Auth и JWT)
+
+Публичны только `GET /ping`, `GET /ready`, `POST /api/auth/register`
+и `POST /api/auth/login`. Все остальные эндпоинты `/api/…` требуют заголовок
+`Authorization: Bearer <access_token>`.
+
+1. `POST /api/auth/register` с `{"username":"…","password":"…"}` создаёт пользователя:
+   `201 {"id":1,"username":"alice"}`. Логин — 3–64 символа (буквы, цифры, `. _ - @ +`,
+   подходит e-mail), хранится в нижнем регистре без пробелов по краям: `Alice`
+   и `alice` — один пользователь. Пароль — 8–72 байта (предел bcrypt). Ошибки:
+   `400` с причиной, `409 user already exists`.
+2. `POST /api/auth/login` с теми же полями возвращает
+   `200 {"access_token":"<JWT>","token_type":"Bearer","expires_in":86400}`;
+   неверный логин или пароль — одинаковый `401 invalid username or password`.
+3. Токен передаётся в каждом запросе к прикладным эндпоинтам.
+
+```sh
+# регистрация и получение токена
+curl -i -X POST http://localhost:8080/api/auth/register \
+  -H 'Content-Type: application/json' -d '{"username":"alice","password":"correct horse"}'
+TOKEN=$(curl -s -X POST http://localhost:8080/api/auth/login \
+  -H 'Content-Type: application/json' -d '{"username":"alice","password":"correct horse"}' \
+  | sed -E 's/.*"access_token":"([^"]+)".*/\1/')
+
+# вызов защищённого API
+curl -i http://localhost:8080/api/budgets -H "Authorization: Bearer $TOKEN"
+
+# без токена и с испорченным токеном — 401
+curl -i http://localhost:8080/api/budgets
+curl -i http://localhost:8080/api/budgets -H "Authorization: Bearer ${TOKEN}x"
+```
+
+Auth хранит пользователей в таблице `users` той же базы PostgreSQL (только хеш
+bcrypt с cost 10, пароль не хранится) и подписывает токен алгоритмом HS256 секретом
+`JWT_SECRET`. Claims: `iss=ledger-auth`, `sub` — ID пользователя, `username`, `iat`, `exp`
+(через `JWT_TTL`, по умолчанию 24 часа). Gateway проверяет токен сам, тем же
+`JWT_SECRET`, без вызова Auth: принимается только HS256 (`alg=none` и другие
+алгоритмы отклоняются), обязательны `iss=ledger-auth`, непустой `sub` и непросроченный `exp`.
+Поэтому уже выданные токены работают и при остановленном Auth, а смена `JWT_SECRET`
+сразу делает их недействительными. Токен нельзя отозвать до истечения `exp`.
+
+| Ситуация | Ответ Gateway |
+| --- | --- |
+| Нет заголовка `Authorization`, схема не `Bearer` или пустой токен | `401 {"error":"missing bearer token"}`, `WWW-Authenticate: Bearer realm="ledger"` |
+| Подпись, алгоритм, `iss`, `sub` или формат неверны, нет `exp` | `401 {"error":"invalid token"}`, `WWW-Authenticate: …, error="invalid_token"` |
+| Истёк `exp` | `401 {"error":"token expired"}` |
+
+Причина отказа пишется в лог Gateway (`reject token for GET /api/budgets: token is expired`),
+сам токен и пароли не логируются. Вход с неизвестным логином занимает столько же
+времени, сколько с неверным паролем: Auth сравнивает пароль с заранее созданным
+хешем, чтобы по времени ответа нельзя было перебирать логины.
 
 ## Переменные окружения
 
@@ -142,19 +238,24 @@ protoc -I ./proto \
 | `DB_USER`, `DB_PASS`, `DB_NAME` | `postgres`, `postgres`, `cashapp` | Compose | Пользователь, пароль и база PostgreSQL; из них Compose строит DSN контейнеров |
 | `DB_PORT` | `5432` | Compose, Ledger | Порт PostgreSQL на `127.0.0.1` хоста; без `DATABASE_URL` — порт DSN Ledger |
 | `DB_HOST` | `localhost` | Ledger | Хост PostgreSQL, если `DATABASE_URL` не задан |
-| `DATABASE_URL` | не задан (в Makefile — `postgres://postgres:postgres@localhost:5432/cashapp?sslmode=disable`) | Ledger, Makefile | DSN; имеет приоритет над `DB_*`. В Compose: `postgres://…@db:5432/…` |
+| `DATABASE_URL` | не задан (в Makefile — `postgres://postgres:postgres@localhost:5432/cashapp?sslmode=disable`) | Ledger, Auth, Makefile | DSN; у Ledger имеет приоритет над `DB_*`, Auth без него не стартует. В Compose: `postgres://…@db:5432/…` |
 | `LEDGER_GRPC_PORT` | `50051` | Ledger, Compose | Порт gRPC-сервера, слушает `0.0.0.0` |
 | `LEDGER_ADDR` | `localhost:50051` | Gateway | Адрес gRPC Ledger; в Compose `ledger:${LEDGER_GRPC_PORT}` |
+| `AUTH_GRPC_PORT` | `50052` | Auth, Compose | Порт gRPC-сервера Auth, слушает `0.0.0.0` |
+| `AUTH_ADDR` | `localhost:50052` | Gateway | Адрес gRPC Auth; в Compose `auth:${AUTH_GRPC_PORT}` |
+| `JWT_SECRET` | **нет, обязателен** | Auth, Gateway, Compose | Общий секрет HS256 не короче 32 байт: `openssl rand -hex 32`. Без него Auth и Gateway не стартуют, а Compose не запускает стенд |
+| `JWT_TTL` | `24h` | Auth | Срок действия токена (`expires_in` в ответе логина) |
 | `GATEWAY_PORT` | `8080` | Compose | Порт Gateway на хосте (`${GATEWAY_PORT}:8080`) |
 | `GATEWAY_ADDR` | `:8080` | Gateway | Адрес HTTP-сервера внутри процесса |
 | `REQUEST_TIMEOUT` | `2s` | Gateway | Таймаут HTTP-запроса и дедлайн gRPC-вызова |
-| `SHUTDOWN_TIMEOUT` | `5s` | Gateway, Ledger | Сколько ждать активные запросы при остановке |
+| `SHUTDOWN_TIMEOUT` | `5s` | Gateway, Ledger, Auth | Сколько ждать активные запросы при остановке |
 | `REDIS_PORT` | `6379` | Compose | Порт Redis на `127.0.0.1` (профиль `cache`) |
 | `REDIS_ADDR`, `REDIS_DB`, `REDIS_PASSWORD` | `localhost:6379`, `0`, пусто | HTTP Ledger | Подключение к Redis |
 | `LEDGER_HTTP_ADDR` | `:8081` | HTTP Ledger | Адрес необязательного HTTP Ledger |
 
 Длительности — положительные Go duration (`500ms`, `2s`); неверное значение
-порта или длительности останавливает запуск с понятной ошибкой. `DB_USER`,
+порта, длительности или короткий `JWT_SECRET` останавливает запуск с понятной ошибкой.
+`JWT_SECRET` — секрет: храните его только в `.env` (файл не в git) и не публикуйте. `DB_USER`,
 `DB_PASS`, `DB_NAME` инициализируют PostgreSQL только при создании пустого тома
 и подставляются в URL без кодирования: не используйте в них `@ : / ? # % $`.
 Пул PostgreSQL: 10 открытых, 5 простаивающих соединений, срок жизни 5 минут.
@@ -163,17 +264,18 @@ protoc -I ./proto \
 
 | Цель | Действие |
 | --- | --- |
-| `make build` | Собрать `bin/ledger`, `bin/ledger-http`, `bin/gateway` |
-| `make test` | `go test ./...` в `ledger/` и `gateway/` |
-| `make vet` | `gofmt -l` и `go vet ./...` в обоих модулях |
+| `make build` | Собрать `bin/ledger`, `bin/ledger-http`, `bin/auth`, `bin/gateway` |
+| `make test` | `go test ./...` в `ledger/`, `auth/` и `gateway/` |
+| `make vet` | `gofmt -l` и `go vet ./...` во всех модулях |
 | `make proto-tools` | Установить `protoc-gen-go` и `protoc-gen-go-grpc` |
-| `make proto` | Сгенерировать код из `proto/` в оба модуля |
-| `make migrate-up` / `make migrate-down` | Поднять `db`, применить / откатить последнюю миграцию Goose для `DATABASE_URL`, показать статус |
-| `make migrate-status` | Статус миграций |
+| `make proto` | Сгенерировать код из `proto/` во все модули |
+| `make migrate-up` | Поднять `db`, применить миграции Goose Ledger и Auth для `DATABASE_URL`, показать статус |
+| `make migrate-down` / `make migrate-down-auth` | Откатить последнюю миграцию Ledger / Auth |
+| `make migrate-status` | Статус миграций Ledger и Auth |
 | `make compose-up` / `make compose-down` | Собрать и поднять стенд с ожиданием healthcheck / остановить и удалить контейнеры (том сохраняется) |
-| `make logs` | Поток логов `gateway`, `ledger`, `db` |
+| `make logs` | Поток логов `gateway`, `ledger`, `auth`, `db` |
 | `make ps` | Состояние контейнеров |
-| `make run-ledger` / `make run-gateway` | Запустить сервис на хосте через `go run` с переменными из `.env` |
+| `make run-ledger` / `make run-auth` / `make run-gateway` | Запустить сервис на хосте через `go run` с переменными из `.env` |
 
 Goose v3.21.1 запускается через `go run` (только драйвер PostgreSQL), установка
 не нужна; установленный бинарь подключается так: `make migrate-up GOOSE=goose`.
@@ -185,12 +287,15 @@ Goose v3.21.1 запускается через `go run` (только драй�
 | `db` | `postgres:17-alpine` | `127.0.0.1:${DB_PORT}` | PostgreSQL, том `postgres_data`, healthcheck `pg_isready` |
 | `migrate` | `./ledger`, этап `migrate` | — | `goose -dir /migrations postgres "$DATABASE_URL" up`, затем выход с кодом 0 |
 | `ledger` | `./ledger` | — | gRPC :50051 только в сети Compose, healthcheck `./ledger healthcheck` |
-| `gateway` | `./gateway` | `${GATEWAY_PORT}:8080` | HTTP API, `LEDGER_ADDR=ledger:50051`, healthcheck `wget -qO- http://localhost:8080/ready` |
+| `auth-migrate` | `./auth`, этап `migrate` | — | `goose -table auth_goose_db_version -dir /migrations postgres "$DATABASE_URL" up`, затем выход с кодом 0 |
+| `auth` | `./auth` | — | gRPC :50052 только в сети Compose, `JWT_SECRET`, `JWT_TTL`, healthcheck `./auth healthcheck` |
+| `gateway` | `./gateway` | `${GATEWAY_PORT}:8080` | HTTP API, `LEDGER_ADDR=ledger:50051`, `AUTH_ADDR=auth:50052`, `JWT_SECRET`, healthcheck `wget -qO- http://localhost:8080/ready` |
 | `redis` | `redis:7-alpine` | `127.0.0.1:${REDIS_PORT}` | Профиль `cache`: только для HTTP Ledger и интеграционных тестов |
 
-Порядок старта задают `depends_on`: `migrate` ждёт `healthy` у `db`, `ledger` —
-`db` и успешного завершения `migrate`, `gateway` — `db` и `healthy` у `ledger`.
-Если миграция не применилась, Ledger не стартует. Приложения работают с
+Порядок старта задают `depends_on`: `migrate` и `auth-migrate` ждут `healthy` у `db`,
+`ledger` — `db` и успешного завершения `migrate`, `auth` — `db` и `auth-migrate`,
+`gateway` — `db` и `healthy` у `ledger` и `auth`. Если миграция не применилась,
+соответствующий сервис не стартует. Приложения работают с
 `restart: unless-stopped`. Dockerfile двухэтапные: `golang:1.24-alpine` собирает
 статический бинарь (`CGO_ENABLED=0 -trimpath -ldflags="-s -w"`), `alpine:3.22`
 запускает его от пользователя `app`. Gateway собирается из своего каталога
@@ -203,33 +308,40 @@ docker compose up -d --wait db          # 1. PostgreSQL healthy
 make migrate-up                          #    миграции Goose с хоста
 docker compose up -d --build ledger      # 2. Ledger (сервис migrate выполнится перед ним)
 docker compose logs ledger               #    Ledger gRPC server listening on 0.0.0.0:50051
-docker compose up -d --build gateway     # 3. Gateway
+docker compose up -d --build auth        # 3. Auth (сервис auth-migrate выполнится перед ним)
+docker compose logs auth                 #    Auth gRPC server listening on 0.0.0.0:50052, token lifetime 24h0m0s
+docker compose up -d --build gateway     # 4. Gateway
 docker compose logs gateway              #    Gateway connected to Ledger gRPC at LEDGER_ADDR=ledger:50051
-docker compose ps                        #    db, ledger, gateway — (healthy); migrate — Exited (0)
+                                         #    Gateway connected to Auth gRPC at AUTH_ADDR=auth:50052
+docker compose ps                        #    db, ledger, auth, gateway — (healthy); migrate, auth-migrate — Exited (0)
 ```
 
-Каждый gRPC-вызов виден в логе Ledger:
-`grpc method=/ledger.v1.LedgerService/AddTransaction code=OK duration=…`;
+Каждый gRPC-вызов виден в логе Ledger или Auth:
+`grpc method=/ledger.v1.LedgerService/AddTransaction code=OK duration=…`,
+`grpc method=/auth.v1.AuthService/Login code=Unauthenticated duration=…`;
 каждый HTTP-запрос — в логе Gateway: `method=POST path=/api/transactions duration=…`.
 Данные PostgreSQL переживают `make compose-down`; `docker compose down -v` удаляет
 и том — после этого `make compose-up` создаст пустую базу и применит миграции.
 
 ## Проверка эндпоинтов
 
-Категория должна быть новой: данные сохраняются между запусками.
+Категория должна быть новой: данные сохраняются между запусками. Прикладные
+эндпоинты требуют токен: получите его, как в разделе
+[Аутентификация](#аутентификация-auth-и-jwt), в переменную `TOKEN`.
 
 ```sh
 curl -i http://localhost:8080/ping
 curl -i http://localhost:8080/ready
-curl -i -X POST http://localhost:8080/api/budgets \
+AUTH="Authorization: Bearer $TOKEN"
+curl -i -X POST http://localhost:8080/api/budgets -H "$AUTH" \
   -H 'Content-Type: application/json' -d '{"category":"grpc-еда","limit":500}'
-curl -i http://localhost:8080/api/budgets
-curl -i -X POST http://localhost:8080/api/transactions \
+curl -i http://localhost:8080/api/budgets -H "$AUTH"
+curl -i -X POST http://localhost:8080/api/transactions -H "$AUTH" \
   -H 'Content-Type: application/json' \
   -d '{"amount":450,"category":"grpc-еда","description":"ланч","date":"2026-11-06"}'
-curl -i http://localhost:8080/api/transactions
-curl -i 'http://localhost:8080/api/reports/summary?from=2026-11-01&to=2026-11-30'
-curl -i -X POST 'http://localhost:8080/api/transactions/bulk?workers=2' \
+curl -i http://localhost:8080/api/transactions -H "$AUTH"
+curl -i 'http://localhost:8080/api/reports/summary?from=2026-11-01&to=2026-11-30' -H "$AUTH"
+curl -i -X POST 'http://localhost:8080/api/transactions/bulk?workers=2' -H "$AUTH" \
   -H 'Content-Type: application/json' \
   -d '[{"amount":30,"category":"grpc-еда","date":"2026-11-07"},{"amount":0,"category":"grpc-еда"},{"amount":100,"category":"grpc-еда"}]'
 docker compose exec db psql -U postgres -d cashapp -c 'TABLE budgets; TABLE expenses;'
@@ -244,22 +356,24 @@ docker compose exec db psql -U postgres -d cashapp -c 'TABLE budgets; TABLE expe
 Коды ошибок:
 
 ```sh
+# 401 — нет токена
+curl -i http://localhost:8080/api/transactions
 # 409 — превышение бюджета
-curl -i -X POST http://localhost:8080/api/transactions \
+curl -i -X POST http://localhost:8080/api/transactions -H "$AUTH" \
   -H 'Content-Type: application/json' -d '{"amount":100,"category":"grpc-еда"}'
 # 400 — валидация в Ledger (InvalidArgument) и ошибка JSON в Gateway
-curl -i -X POST http://localhost:8080/api/transactions \
+curl -i -X POST http://localhost:8080/api/transactions -H "$AUTH" \
   -H 'Content-Type: application/json' -d '{"amount":0,"category":"grpc-еда"}'
-curl -i -X POST http://localhost:8080/api/transactions \
+curl -i -X POST http://localhost:8080/api/transactions -H "$AUTH" \
   -H 'Content-Type: application/json' -d '{"amount":"x"}'
-curl -i 'http://localhost:8080/api/reports/summary?from=2026-11-30&to=2026-11-01'
+curl -i 'http://localhost:8080/api/reports/summary?from=2026-11-30&to=2026-11-01' -H "$AUTH"
 # 504 — запрос дольше REQUEST_TIMEOUT: таблица заблокирована на 4 секунды
 docker compose exec -T db psql -U postgres -d cashapp \
   -c 'BEGIN; LOCK TABLE expenses IN ACCESS EXCLUSIVE MODE; SELECT pg_sleep(4); ROLLBACK;' &
-sleep 1; curl -i http://localhost:8080/api/transactions; wait
+sleep 1; curl -i http://localhost:8080/api/transactions -H "$AUTH"; wait
 # 500 и 503 — Ledger остановлен
 docker compose stop ledger
-sleep 25; curl -i http://localhost:8080/api/budgets; curl -i http://localhost:8080/ready
+sleep 25; curl -i http://localhost:8080/api/budgets -H "$AUTH"; curl -i http://localhost:8080/ready
 docker compose start ledger
 ```
 
@@ -271,28 +385,31 @@ gRPC ещё пытается соединиться по прежнему адр
 таймаут соединения gRPC), вызовы сразу получают `Unavailable`: API отвечает
 `500`, `/ready` — `503`, `/ping` — `200`.
 Gateway не перезапускается: после `docker compose start ledger` соединение
-восстанавливается само, и `/ready` снова возвращает `200`.
+восстанавливается само, и `/ready` снова возвращает `200`. С Auth так же:
+при остановленном `auth` логин и регистрация отвечают `504`, затем `500`, `/ready` —
+`503 {"error":"auth is not ready"}`, а уже выданные токены продолжают работать.
 
 ## Готовность и корректное завершение
 
 - `GET /ping` — liveness: `200` и `"pong"`, Ledger не вызывается.
-- `GET /ready` — readiness: Gateway вызывает стандартный gRPC health-сервис Ledger
-  (`grpc.health.v1.Health/Check` для `ledger.v1.LedgerService`) с отдельным
-  таймаутом 1 секунда. `SERVING` → `200 {"status":"ready"}`, иначе
-  `503 {"error":"ledger is not ready"}` с причиной в логе. Healthcheck Compose
+- `GET /ready` — readiness: Gateway параллельно вызывает стандартные gRPC
+  health-сервисы Ledger и Auth (`grpc.health.v1.Health/Check` для
+  `ledger.v1.LedgerService` и `auth.v1.AuthService`) с общим таймаутом 1 секунда.
+  Оба `SERVING` → `200 {"status":"ready"}`, иначе `503 {"error":"ledger is not ready"}`
+  или `503 {"error":"auth is not ready"}` с причиной в логе. Healthcheck Compose
   у `gateway` проверяет именно `/ready`.
-- Ledger сообщает `SERVING` после подключения к PostgreSQL и проверки схемы.
-  `ledger healthcheck` (healthcheck контейнера) запрашивает тот же статус по
-  `127.0.0.1:$LEDGER_GRPC_PORT`.
-- При старте Gateway проверяет здоровье Ledger и пишет в лог результат.
-  Недоступный Ledger не мешает запуску: соединение устанавливается лениво
-  и восстанавливается автоматически, `/ready` отвечает `503`, пока Ledger не готов.
-- По `SIGTERM`/`SIGINT` (`docker compose stop`, `Ctrl+C`) Ledger переводит
-  health в `NOT_SERVING`, перестаёт принимать вызовы и ждёт активные
-  (`GracefulStop`) не дольше `SHUTDOWN_TIMEOUT`, затем прерывает оставшиеся
-  и закрывает пул PostgreSQL. Gateway закрывает слушатель, дожидается активных
+- Ledger и Auth сообщают `SERVING` после подключения к PostgreSQL и проверки схемы.
+  `ledger healthcheck` и `auth healthcheck` (healthcheck контейнеров) запрашивают
+  тот же статус по `127.0.0.1:$LEDGER_GRPC_PORT` и `127.0.0.1:$AUTH_GRPC_PORT`.
+- При старте Gateway проверяет здоровье Ledger и Auth и пишет в лог результат.
+  Недоступный сервис не мешает запуску: соединения устанавливаются лениво
+  и восстанавливаются автоматически, `/ready` отвечает `503`, пока оба не готовы.
+- По `SIGTERM`/`SIGINT` (`docker compose stop`, `Ctrl+C`) Ledger и Auth переводят
+  health в `NOT_SERVING`, перестают принимать вызовы и ждут активные
+  (`GracefulStop`) не дольше `SHUTDOWN_TIMEOUT`, затем прерывают оставшиеся
+  и закрывают пул PostgreSQL. Gateway закрывает слушатель, дожидается активных
   HTTP-запросов (`http.Server.Shutdown`) с тем же лимитом и закрывает
-  gRPC-соединение. Оба процесса пишут в лог начало и конец остановки.
+  gRPC-соединения. Все процессы пишут в лог начало и конец остановки.
 
 ## PostgreSQL и миграции
 
@@ -322,17 +439,33 @@ goose -dir ./ledger/migrations postgres "$DATABASE_URL" status
 или строка содержит NUL. Откат миграций 1–2 удаляет таблицы вместе с данными.
 После отката выполните `make migrate-up`: Ledger требует схему миграции 3.
 
+Миграции Auth лежат в `auth/migrations/` (`00001_users.sql` — таблица `users`:
+уникальный нормализованный `username`, хеш bcrypt, `created_at`). Они применяются
+к той же базе, но хранят историю версий в отдельной таблице `auth_goose_db_version`,
+поэтому номера версий Ledger и Auth не пересекаются:
+
+```sh
+goose -table auth_goose_db_version -dir ./auth/migrations postgres "$DATABASE_URL" up
+goose -table auth_goose_db_version -dir ./auth/migrations postgres "$DATABASE_URL" status
+```
+
+`make migrate-up` применяет обе цепочки, в Compose это делают `migrate` и `auth-migrate`.
+Откат — `make migrate-down-auth`: `Down` удаляет таблицу `users` вместе со всеми
+учётными записями (выданные токены при этом остаются действительными до `exp`);
+после отката выполните `make migrate-up` — Auth без таблицы не стартует.
+
 ## Запуск на хосте без контейнеров приложений
 
 ```sh
-cp .env.example .env
-make migrate-up      # PostgreSQL в Compose + миграции
+cp .env.example .env # и задать JWT_SECRET
+make migrate-up      # PostgreSQL в Compose + миграции Ledger и Auth
 make run-ledger      # терминал 1: gRPC на 0.0.0.0:50051
-make run-gateway     # терминал 2: HTTP на :8080, LEDGER_ADDR=localhost:50051
+make run-auth        # терминал 2: gRPC на 0.0.0.0:50052
+make run-gateway     # терминал 3: HTTP на :8080, LEDGER_ADDR=localhost:50051, AUTH_ADDR=localhost:50052
 ```
 
 Контейнер `gateway` тоже занимает порт 8080: перед `make run-gateway` выполните
-`docker compose stop gateway` или задайте другой `GATEWAY_ADDR`. Оба процесса
+`docker compose stop gateway` или задайте другой `GATEWAY_ADDR`. Процессы
 работают до `Ctrl+C` и завершаются так же корректно, как в контейнерах.
 
 ## Таймауты запросов
@@ -429,8 +562,9 @@ curl -i 'http://localhost:8081/api/reports/summary?from=2026-11-01&to=2026-11-30
 
 ```sh
 make vet                                  # gofmt -l . и go vet
-make test                                 # go test ./... в обоих модулях
+make test                                 # go test ./... во всех модулях
 (cd ledger && go test -race ./...)
+(cd auth && go test -race ./...)
 (cd gateway && go test -race ./...)
 ```
 
@@ -439,9 +573,15 @@ make test                                 # go test ./... в обоих моду
   сохранность данных при отказах, распространение дедлайна, импорт, логи.
 - `ledger/cmd/ledger/` проверяет конфигурацию, health и корректное завершение
   gRPC-сервера, `ledger healthcheck`.
-- `gateway/internal/api/` проверяет трансляцию HTTP ↔ gRPC на управляемом
-  фейковом gRPC-сервере: DTO, маппинг кодов в HTTP, отклонение JSON до вызова
-  Ledger, передачу дедлайна, `/ready`. Бизнес-логику Gateway больше не содержит.
+- `auth/` проверяет правила логина и пароля (`domain/`), регистрацию и логин
+  с bcrypt (`service/`), подпись токена (`internal/token/`), коды gRPC через
+  `bufconn` с настоящим сервисом (`internal/grpcapi/`) и конфигурацию, health
+  и остановку сервера (`cmd/auth/`).
+- `gateway/internal/api/` проверяет трансляцию HTTP ↔ gRPC на управляемых
+  фейковых gRPC-серверах Ledger и Auth: DTO, маппинг кодов в HTTP, отклонение JSON
+  до вызова сервисов, передачу дедлайна, `/ready`, а также проверку JWT:
+  отсутствующий, испорченный, просроченный токен, чужой секрет, `alg=none`,
+  чужой `iss`. Бизнес-логику Gateway не содержит.
 
 Интеграционные тесты требуют отдельной доступной PostgreSQL и Redis; без
 переменных ниже они пропускаются. SQL-тесты изолируют данные отдельной схемой,
@@ -451,7 +591,13 @@ Redis-тесты используют собственные ключи в БД 
 docker compose up -d --wait db redis
 export LEDGER_TEST_DATABASE_URL='postgres://postgres:postgres@localhost:5432/cashapp?sslmode=disable'
 export LEDGER_TEST_REDIS_ADDR='localhost:6379'
+export AUTH_TEST_DATABASE_URL="$LEDGER_TEST_DATABASE_URL"
 (cd ledger && go test ./... -count=1)
+(cd auth && go test ./... -count=1)
 ```
+
+Тест репозитория Auth (`auth/internal/repository/pg/`) тоже создаёт собственную
+схему, применяет `Up` миграций Auth и проверяет вставку, поиск, уникальность
+логина при параллельной регистрации и ограничения таблицы.
 
 Правила разработки — [AGENTS.md](AGENTS.md) и каталог [rules](rules/).

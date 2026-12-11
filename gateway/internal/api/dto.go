@@ -69,3 +69,22 @@ func (r CreateBudgetRequest) toProto() *ledgerv1.CreateBudgetRequest {
 func budgetResponse(b *ledgerv1.Budget) BudgetResponse {
 	return BudgetResponse{Category: b.GetCategory(), Limit: b.GetLimit()}
 }
+
+// CredentialsRequest — тело POST /api/auth/register и POST /api/auth/login.
+type CredentialsRequest struct {
+	Username string `json:"username"`
+	Password string `json:"password"`
+}
+
+// UserResponse описывает зарегистрированного пользователя.
+type UserResponse struct {
+	ID       int64  `json:"id"`
+	Username string `json:"username"`
+}
+
+// TokenResponse — access-токен для заголовка `Authorization: Bearer <access_token>`.
+type TokenResponse struct {
+	AccessToken string `json:"access_token"`
+	TokenType   string `json:"token_type"`
+	ExpiresIn   int64  `json:"expires_in"`
+}

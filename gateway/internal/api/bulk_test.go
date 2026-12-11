@@ -132,7 +132,7 @@ func TestBulkImportRejectsInvalidRequestsBeforeCallingLedger(t *testing.T) {
 			fake := &fakeLedger{}
 			response := request(t, newGateway(t, fake), http.MethodPost, "/api/transactions/bulk?"+tc.query, tc.body, http.StatusBadRequest)
 			assertJSONError(t, response, tc.wantError)
-			assertNoLedgerCalls(t, fake)
+			assertNoCalls(t, fake)
 		})
 	}
 }

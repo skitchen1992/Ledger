@@ -13,6 +13,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/golang-jwt/jwt/v5"
 	"google.golang.org/protobuf/proto"
 )
 
@@ -62,10 +63,7 @@ func TestAllAPIOperationsPropagateRequestTimeoutToLedger(t *testing.T) {
 	} {
 		t.Run(tc.method+" "+tc.path, func(t *testing.T) {
 			ledger := newWaitingLedger()
-			handler, err := NewHandlerWithTimeout(startLedger(t, &ledger.fakeLedger).conn, timeout)
-			if err != nil {
-				t.Fatal(err)
-			}
+			handler := newHandler(t, startLedger(t, &ledger.fakeLedger).conn, nil, timeout)
 			started := time.Now()
 			response := request(t, handler, tc.method, tc.path, tc.body, http.StatusGatewayTimeout)
 			assertJSONError(t, response, timeoutMessage)
@@ -88,7 +86,7 @@ func TestRequestUsesEarlierParentDeadlineAndCancellation(t *testing.T) {
 	for _, mode := range []string{"deadline", "cancel"} {
 		t.Run(mode, func(t *testing.T) {
 			ledger := newWaitingLedger()
-			handler := NewHandler(startLedger(t, &ledger.fakeLedger).conn)
+			handler := newHandler(t, startLedger(t, &ledger.fakeLedger).conn, nil, DefaultRequestTimeout)
 			var ctx context.Context
 			var cancel context.CancelFunc
 			if mode == "deadline" {
@@ -98,10 +96,11 @@ func TestRequestUsesEarlierParentDeadlineAndCancellation(t *testing.T) {
 			}
 			defer cancel()
 			response := httptest.NewRecorder()
+			req := authorize(t, httptest.NewRequest(http.MethodGet, "/api/transactions", nil).WithContext(ctx))
 			finished := make(chan struct{})
 			go func() {
 				defer close(finished)
-				handler.ServeHTTP(response, httptest.NewRequest(http.MethodGet, "/api/transactions", nil).WithContext(ctx))
+				handler.ServeHTTP(response, req)
 			}()
 			select {
 			case <-ledger.started:
@@ -146,10 +145,7 @@ func TestMiddlewareDiscardsPartialResponseAndWaitsForHandler(t *testing.T) {
 
 func TestSlowRequestBodyTimesOutWithoutCallingLedger(t *testing.T) {
 	fake := &fakeLedger{}
-	handler, err := NewHandlerWithTimeout(startLedger(t, fake).conn, 20*time.Millisecond)
-	if err != nil {
-		t.Fatal(err)
-	}
+	handler := newHandler(t, startLedger(t, fake).conn, nil, 20*time.Millisecond)
 	server := httptest.NewServer(handler)
 	t.Cleanup(server.Close)
 	connection, err := net.DialTimeout("tcp", strings.TrimPrefix(server.URL, "http://"), time.Second)
@@ -160,7 +156,9 @@ func TestSlowRequestBodyTimesOutWithoutCallingLedger(t *testing.T) {
 	if err := connection.SetDeadline(time.Now().Add(2 * time.Second)); err != nil {
 		t.Fatal(err)
 	}
-	_, err = io.WriteString(connection, "POST /api/transactions HTTP/1.1\r\nHost: localhost\r\nContent-Type: application/json\r\nContent-Length: 100\r\n\r\n{\"category\":\"еда\",")
+	token := signToken(t, jwt.SigningMethodHS256, testJWTSecret, testClaims())
+	_, err = io.WriteString(connection, "POST /api/transactions HTTP/1.1\r\nHost: localhost\r\nAuthorization: Bearer "+token+
+		"\r\nContent-Type: application/json\r\nContent-Length: 100\r\n\r\n{\"category\":\"еда\",")
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -176,12 +174,12 @@ func TestSlowRequestBodyTimesOutWithoutCallingLedger(t *testing.T) {
 	if response.StatusCode != http.StatusGatewayTimeout || string(body) != `{"error":"request timed out or canceled"}`+"\n" {
 		t.Errorf("slow body response = %d %s, want 504 timeout JSON", response.StatusCode, body)
 	}
-	assertNoLedgerCalls(t, fake)
+	assertNoCalls(t, fake)
 }
 
 func TestTimeoutConstructorRejectsNonPositiveDurations(t *testing.T) {
 	for _, timeout := range []time.Duration{0, -time.Second} {
-		if handler, err := NewHandlerWithTimeout(nil, timeout); err == nil || handler != nil {
+		if handler, err := NewHandler(Config{JWTSecret: testJWTSecret, RequestTimeout: timeout}); err == nil || handler != nil {
 			t.Errorf("timeout %s created handler=%v, err=%v", timeout, handler, err)
 		}
 	}
@@ -189,11 +187,7 @@ func TestTimeoutConstructorRejectsNonPositiveDurations(t *testing.T) {
 
 func TestSuccessfulRequestDeadlineDoesNotAffectReusedConnection(t *testing.T) {
 	const timeout = 100 * time.Millisecond
-	handler, err := NewHandlerWithTimeout(nil, timeout)
-	if err != nil {
-		t.Fatal(err)
-	}
-	server := httptest.NewServer(handler)
+	server := httptest.NewServer(newHandler(t, nil, nil, timeout))
 	t.Cleanup(server.Close)
 	transport := &http.Transport{MaxConnsPerHost: 1}
 	t.Cleanup(transport.CloseIdleConnections)

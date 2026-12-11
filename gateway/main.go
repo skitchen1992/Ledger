@@ -12,6 +12,7 @@ import (
 	"syscall"
 	"time"
 
+	authv1 "github.com/skitchen1992/Ledger/gateway/auth/v1"
 	"github.com/skitchen1992/Ledger/gateway/internal/api"
 	ledgerv1 "github.com/skitchen1992/Ledger/gateway/ledger/v1"
 	"google.golang.org/grpc"
@@ -21,8 +22,9 @@ import (
 
 const (
 	defaultLedgerAddr      = "localhost:50051"
+	defaultAuthAddr        = "localhost:50052"
 	defaultShutdownTimeout = 5 * time.Second
-	ledgerCheckTimeout     = 3 * time.Second
+	serviceCheckTimeout    = 3 * time.Second
 )
 
 func main() {
@@ -43,18 +45,20 @@ func run(ctx context.Context) error {
 	if err != nil {
 		return err
 	}
-	ledgerAddr := os.Getenv("LEDGER_ADDR")
-	if ledgerAddr == "" {
-		ledgerAddr = defaultLedgerAddr
-	}
-	// The connection is established lazily and re-established after failures,
-	// so Gateway starts even if Ledger is not up yet; /ready reports it.
-	conn, err := grpc.NewClient(ledgerAddr, grpc.WithTransportCredentials(insecure.NewCredentials()))
+	jwtSecret, err := jwtSecretFromEnv()
 	if err != nil {
-		return fmt.Errorf("create Ledger gRPC client for LEDGER_ADDR=%q: %w", ledgerAddr, err)
+		return err
 	}
-	defer conn.Close()
-	checkLedger(ctx, conn, ledgerAddr)
+	ledger, err := newServiceClient(ctx, "Ledger", "LEDGER_ADDR", defaultLedgerAddr, ledgerv1.LedgerService_ServiceDesc.ServiceName)
+	if err != nil {
+		return err
+	}
+	defer ledger.Close()
+	auth, err := newServiceClient(ctx, "Auth", "AUTH_ADDR", defaultAuthAddr, authv1.AuthService_ServiceDesc.ServiceName)
+	if err != nil {
+		return err
+	}
+	defer auth.Close()
 
 	addr := os.Getenv("GATEWAY_ADDR")
 	if addr == "" {
@@ -65,7 +69,9 @@ func run(ctx context.Context) error {
 		return fmt.Errorf("listen for Gateway HTTP requests: %w", err)
 	}
 	log.Printf("Gateway HTTP listening on %s", listener.Addr())
-	handler, err := api.NewHandlerWithTimeout(conn, timeout)
+	handler, err := api.NewHandler(api.Config{
+		Ledger: ledger, Auth: auth, JWTSecret: jwtSecret, RequestTimeout: timeout,
+	})
 	if err != nil {
 		listener.Close()
 		return err
@@ -73,21 +79,45 @@ func run(ctx context.Context) error {
 	return serve(ctx, listener, handler, shutdownTimeout)
 }
 
-// checkLedger logs whether Ledger answers its gRPC health check at startup.
-func checkLedger(ctx context.Context, conn grpc.ClientConnInterface, ledgerAddr string) {
-	ctx, cancel := context.WithTimeout(ctx, ledgerCheckTimeout)
+// newServiceClient creates the gRPC client of a service whose address is in
+// env (fallback if unset) and logs whether the service is healthy. The
+// connection is established lazily and re-established after failures, so
+// Gateway starts even if the service is not up yet; /ready reports it.
+func newServiceClient(ctx context.Context, name, env, fallback, service string) (*grpc.ClientConn, error) {
+	addr := os.Getenv(env)
+	if addr == "" {
+		addr = fallback
+	}
+	conn, err := grpc.NewClient(addr, grpc.WithTransportCredentials(insecure.NewCredentials()))
+	if err != nil {
+		return nil, fmt.Errorf("create %s gRPC client for %s=%q: %w", name, env, addr, err)
+	}
+	checkService(ctx, conn, name, env, addr, service)
+	return conn, nil
+}
+
+// checkService logs whether a service answers its gRPC health check at startup.
+func checkService(ctx context.Context, conn grpc.ClientConnInterface, name, env, addr, service string) {
+	ctx, cancel := context.WithTimeout(ctx, serviceCheckTimeout)
 	defer cancel()
-	response, err := healthpb.NewHealthClient(conn).Check(ctx, &healthpb.HealthCheckRequest{
-		Service: ledgerv1.LedgerService_ServiceDesc.ServiceName,
-	})
+	response, err := healthpb.NewHealthClient(conn).Check(ctx, &healthpb.HealthCheckRequest{Service: service})
 	if err == nil && response.GetStatus() == healthpb.HealthCheckResponse_SERVING {
-		log.Printf("Gateway connected to Ledger gRPC at LEDGER_ADDR=%s", ledgerAddr)
+		log.Printf("Gateway connected to %s gRPC at %s=%s", name, env, addr)
 		return
 	}
 	if err == nil {
-		err = fmt.Errorf("LedgerService status is %s", response.GetStatus())
+		err = fmt.Errorf("%s status is %s", service, response.GetStatus())
 	}
-	log.Printf("Ledger gRPC at LEDGER_ADDR=%s is not ready yet: %v; GET /ready returns 503 until it is", ledgerAddr, err)
+	log.Printf("%s gRPC at %s=%s is not ready yet: %v; GET /ready returns 503 until it is", name, env, addr, err)
+}
+
+// jwtSecretFromEnv reads the HS256 secret shared with Auth; it is required.
+func jwtSecretFromEnv() ([]byte, error) {
+	secret := os.Getenv("JWT_SECRET")
+	if len(secret) < api.MinJWTSecretBytes {
+		return nil, fmt.Errorf("JWT_SECRET must be at least %d bytes long; generate one with: openssl rand -hex 32", api.MinJWTSecretBytes)
+	}
+	return []byte(secret), nil
 }
 
 func durationFromEnv(name string, fallback time.Duration, example string) (time.Duration, error) {

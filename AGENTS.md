@@ -8,13 +8,13 @@
 | --- | --- |
 | Процесс разработки, проверки и готовность результата | [rules/core/001-dev-workflow.mdc](rules/core/001-dev-workflow.mdc) |
 | Написание или изменение тестов, фикстуры и проверка отказов | [rules/core/002-testing.mdc](rules/core/002-testing.mdc) |
-| Модели, состояние, функции, публичные интерфейсы, зависимости, gRPC-контракт `proto/`, Docker Compose, Makefile и переменные окружения | [rules/backend/100-architecture.mdc](rules/backend/100-architecture.mdc) |
+| Модели, состояние, функции, публичные интерфейсы, зависимости, gRPC-контракты `proto/`, сервис Auth и JWT, Docker Compose, Makefile и переменные окружения | [rules/backend/100-architecture.mdc](rules/backend/100-architecture.mdc) |
 | Валидация, загрузка JSON, ошибки, коды gRPC/HTTP, запуск и остановка, ввод-вывод и сохранность данных | [rules/backend/104-error-handling.mdc](rules/backend/104-error-handling.mdc) |
-| SQL-схема, версии миграций, применение, откат и сохранность данных при преобразовании | [rules/backend/105-migrations.mdc](rules/backend/105-migrations.mdc) |
+| SQL-схема, версии миграций Ledger и Auth, применение, откат и сохранность данных при преобразовании | [rules/backend/105-migrations.mdc](rules/backend/105-migrations.mdc) |
 
 Все пути указаны относительно корня Ledger. Правила физически находятся
-в `rules/` и описывают разработку сервисов `gateway/` и `ledger/`, включая Go-код,
-gRPC-контракт, SQL-миграции и инфраструктуру запуска. Читайте их по таблице, даже если редактор не подключает
+в `rules/` и описывают разработку сервисов `gateway/`, `ledger/` и `auth/`, включая Go-код,
+gRPC-контракты, SQL-миграции и инфраструктуру запуска. Читайте их по таблице, даже если редактор не подключает
 файлы `.mdc` автоматически.
 
 Все правила относятся к Ledger и самодостаточны. `AGENTS.md` служит навигатором;

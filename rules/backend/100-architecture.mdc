@@ -1,17 +1,20 @@
 ---
-description: Ответственность кода, контракты и границы зависимостей Gateway и Ledger.
+description: Ответственность кода, контракты и границы зависимостей Gateway, Ledger и Auth.
 globs: "**/*.go"
 alwaysApply: false
 ---
 
-# Архитектура Gateway и Ledger
+# Архитектура Gateway, Ledger и Auth
 
-Каталоги `gateway/` и `ledger/` содержат отдельные `go.mod` с версией Go 1.24
+Каталоги `gateway/`, `ledger/` и `auth/` содержат отдельные `go.mod` с версией Go 1.24
 (минимум для `google.golang.org/grpc` v1.80); корневого модуля нет, Gateway
-не зависит от модуля Ledger. Ledger использует PostgreSQL через `database/sql`
-и pgx, Redis через `github.com/redis/go-redis/v9`. Сервисы общаются по gRPC;
-контракт — `proto/ledger/v1/ledger.proto`. Названия каталогов правил
-не предписывают создавать одноимённые каталоги кода.
+не зависит от модулей Ledger и Auth, Auth — от Ledger. Ledger использует PostgreSQL
+через `database/sql` и pgx, Redis через `github.com/redis/go-redis/v9`; Auth —
+PostgreSQL через `database/sql` и pgx, `golang.org/x/crypto/bcrypt`
+и `github.com/golang-jwt/jwt/v5`; Gateway — тот же пакет JWT для проверки токена.
+Сервисы общаются по gRPC; контракты — `proto/ledger/v1/ledger.proto`
+и `proto/auth/v1/auth.proto`. Названия каталогов правил не предписывают
+создавать одноимённые каталоги кода.
 
 ## Ответственность и зависимости
 
@@ -57,18 +60,50 @@ alwaysApply: false
 - `ledger/ledger.go` сохраняет прежнее хранилище `Ledger` в памяти и совместимый
   API; модели и ошибки ссылаются на домен. Gateway этим хранилищем не пользуется.
 - Gateway запускает HTTP на `:8080` (или `GATEWAY_ADDR`), `/ping` возвращает `200` и `"pong"`,
-  `/ready` — `200` только при статусе `SERVING` health-сервиса Ledger, иначе `503`.
+  `/ready` — `200` только при статусе `SERVING` health-сервисов Ledger и Auth
+  (проверяются параллельно), иначе `503`.
   `gateway/internal/api/` содержит прежние DTO, GET/POST маршруты бюджетов
-  и транзакций, `POST /api/transactions/bulk`, GET отчёта, JSON-ответы и middleware.
-  `main` создаёт `grpc.NewClient` по `LEDGER_ADDR` (по умолчанию `localhost:50051`),
-  закрывает соединение при остановке и передаёт его в `api.NewHandlerWithTimeout`.
-  Обработчики формируют gRPC-запросы из DTO и вызывают Ledger с контекстом запроса,
-  не валидируют бизнес-правила и не хранят данные. Создание транзакции возвращает
-  сохранённую сущность с ID.
-- Gateway импортирует только свой пакет `gateway/ledger/v1` и библиотеки gRPC;
-  не импортирует модуль Ledger, `database/sql`, pgx или Redis. Вход в бизнес-логику —
-  только gRPC-клиент. Проверку формата JSON, дат отчёта и целочисленности `workers`
-  Gateway выполняет сам; диапазон `workers` и бизнес-правила проверяет Ledger.
+  и транзакций, `POST /api/transactions/bulk`, GET отчёта, `POST /api/auth/register`
+  и `POST /api/auth/login`, JSON-ответы и middleware. `main` создаёт `grpc.NewClient`
+  по `LEDGER_ADDR` (по умолчанию `localhost:50051`) и `AUTH_ADDR` (`localhost:50052`),
+  читает обязательный `JWT_SECRET`, закрывает соединения при остановке и передаёт
+  их в `api.NewHandler(api.Config{…})`. Обработчики формируют gRPC-запросы из DTO
+  и вызывают сервисы с контекстом запроса, не валидируют бизнес-правила и не хранят
+  данные. Создание транзакции возвращает сохранённую сущность с ID.
+- Gateway импортирует только свои пакеты `gateway/ledger/v1`, `gateway/auth/v1`,
+  библиотеки gRPC и `golang-jwt`; не импортирует модули Ledger и Auth, `database/sql`,
+  pgx, bcrypt или Redis. Вход в бизнес-логику — только gRPC-клиенты. Проверку формата
+  JSON, дат отчёта и целочисленности `workers` Gateway выполняет сам; диапазон
+  `workers` и бизнес-правила проверяет Ledger, правила логина и пароля — Auth.
+- Прикладные маршруты `/api/…`, кроме `/api/auth/…`, защищает `authMiddleware`
+  (между middleware таймаута и маршрутами): заголовок `Authorization: Bearer <token>`,
+  JWT проверяется локально секретом `JWT_SECRET` без вызова Auth — только HS256,
+  `iss=ledger-auth`, обязательные непросроченный `exp` и непустой `sub`.
+  `/ping`, `/ready`, регистрация, логин и пути вне `/api/` токена не требуют.
+  Идентификатор пользователя из токена в Ledger не передаётся: данные Ledger общие.
+- `auth/domain/` содержит `User`, нормализацию логина (обрезка пробелов, нижний
+  регистр), правила логина (3–64 символа: буквы, цифры, `. _ - @ +`) и пароля
+  (8–72 байта), ошибки `ErrInvalidInput`, `ErrUserExists`, `ErrInvalidCredentials`
+  и контракт `UserRepository` (`found` при отсутствии пользователя). Домен
+  не зависит от gRPC, SQL, bcrypt и JWT.
+- `auth/service/` реализует `Register` (валидация, bcrypt, сохранение) и `Login`
+  (поиск, сравнение пароля, выдача токена через интерфейс `TokenIssuer`).
+  Неизвестный логин и неверный пароль дают `ErrInvalidCredentials`; для неизвестного
+  логина пароль сравнивается с заранее созданным хешем. Ошибки хранилища
+  и подписи не маскируются под неверные учётные данные. Cost bcrypt —
+  `bcrypt.DefaultCost` в работе, `bcrypt.MinCost` в тестах.
+- `auth/internal/token/` подписывает JWT HS256: `iss=ledger-auth`, `sub` = ID,
+  `username`, `iat`, `exp` (`JWT_TTL`, по умолчанию 24 часа); секрет не короче
+  32 байт. `auth/internal/repository/pg/` реализует `UserRepository` SQL-запросами;
+  уникальность логина обеспечивает `UNIQUE`, нарушение `23505` — `ErrUserExists`.
+  `auth/internal/db/` открывает пул по `DATABASE_URL`, проверяет `PingContext` и схему.
+- `auth/internal/grpcapi/` реализует `AuthServiceServer` и переводит ошибки в коды
+  gRPC; `auth/cmd/auth/` читает env, собирает зависимости и запускает gRPC-сервер
+  на `0.0.0.0:$AUTH_GRPC_PORT` (по умолчанию 50052) с health-сервисом
+  `auth.v1.AuthService`; `auth healthcheck` проверяет его статус.
+- `proto/auth/v1/auth.proto` — единственный источник контракта `AuthService`
+  (`Register`, `Login`). `make proto` генерирует его в `auth/auth/v1` и `gateway/auth/v1`
+  (пакет `authv1`); сгенерированные файлы не редактируются вручную.
 - Ledger по gRPC использует `app.New`: данные в PostgreSQL, Redis не нужен.
   При одинаковом DSN данные общие с HTTP Ledger. Отчёт Gateway возвращает объект
   «категория → сумма», HTTP Ledger сохраняет структуру с интервалом, общей суммой
@@ -77,14 +112,15 @@ alwaysApply: false
   и JSON-ошибку. Оба приложения корректно завершаются по SIGTERM в пределах
   `SHUTDOWN_TIMEOUT` и освобождают ресурсы.
 - Конфигурация задаётся только переменными окружения (шаблон `.env.example`).
-  `docker-compose.yml` разворачивает `db`, одноразовый `migrate`, `ledger`
-  и `gateway`; `Makefile` содержит цели сборки, тестов, генерации, миграций
-  и управления стендом.
+  `JWT_SECRET` не имеет значения по умолчанию ни в коде, ни в Compose.
+  `docker-compose.yml` разворачивает `db`, одноразовые `migrate` и `auth-migrate`,
+  `ledger`, `auth` и `gateway`; `Makefile` содержит цели сборки, тестов, генерации,
+  миграций и управления стендом для всех модулей.
 - `ledger/budgets.json` — пример для прежнего `LoadBudgets(io.Reader)`.
   Запуск нового HTTP-сервиса его не читает.
 
-Направление зависимостей — от HTTP Gateway к gRPC-контракту, от gRPC- и HTTP-обработчиков
-Ledger к интерфейсу сервиса, от сервиса и репозиториев к домену. Только сборка знает конкретное хранилище. Бизнес-логика не зависит
+Направление зависимостей — от HTTP Gateway к gRPC-контрактам, от gRPC- и HTTP-обработчиков
+Ledger и Auth к сервисному слою, от сервиса и репозиториев к домену. Только сборка знает конкретное хранилище. Бизнес-логика не зависит
 от stdout или имени файла.
 Ошибки возвращаются вызывающему коду, соединения передаются явно и закрываются
 их владельцем. Связанный код держите рядом с владельцем; пакеты, интерфейсы

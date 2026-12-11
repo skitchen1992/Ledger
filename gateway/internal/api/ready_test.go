@@ -8,6 +8,7 @@ import (
 	"testing"
 	"time"
 
+	authv1 "github.com/skitchen1992/Ledger/gateway/auth/v1"
 	ledgerv1 "github.com/skitchen1992/Ledger/gateway/ledger/v1"
 	"google.golang.org/grpc"
 	"google.golang.org/grpc/credentials/insecure"
@@ -18,7 +19,7 @@ import (
 func TestReadyReflectsLedgerHealth(t *testing.T) {
 	output := captureLog(t)
 	ledger := startLedger(t, &fakeLedger{})
-	handler := NewHandler(ledger.conn)
+	handler := newHandler(t, ledger.conn, startAuth(t, &fakeAuth{}).conn, DefaultRequestTimeout)
 
 	response := request(t, handler, http.MethodGet, "/ready", "", http.StatusOK)
 	if got := response.Body.String(); got != `{"status":"ready"}`+"\n" {
@@ -36,6 +37,26 @@ func TestReadyReflectsLedgerHealth(t *testing.T) {
 	ledger.server.Stop()
 	response = request(t, handler, http.MethodGet, "/ready", "", http.StatusServiceUnavailable)
 	assertJSONError(t, response, "ledger is not ready")
+	request(t, handler, http.MethodGet, "/ping", "", http.StatusOK)
+}
+
+func TestReadyReflectsAuthHealth(t *testing.T) {
+	output := captureLog(t)
+	auth := startAuth(t, &fakeAuth{})
+	handler := newHandler(t, startLedger(t, &fakeLedger{}).conn, auth.conn, DefaultRequestTimeout)
+	request(t, handler, http.MethodGet, "/ready", "", http.StatusOK)
+
+	auth.health.SetServingStatus(authv1.AuthService_ServiceDesc.ServiceName, healthpb.HealthCheckResponse_NOT_SERVING)
+	response := request(t, handler, http.MethodGet, "/ready", "", http.StatusServiceUnavailable)
+	assertJSONError(t, response, "auth is not ready")
+	if got := output.String(); !strings.Contains(got, "Auth is not ready") || !strings.Contains(got, "NOT_SERVING") {
+		t.Errorf("log = %q, want the Auth health status", got)
+	}
+
+	// Auth stopped: logins are impossible, so Gateway is not ready; /ping still answers.
+	auth.server.Stop()
+	response = request(t, handler, http.MethodGet, "/ready", "", http.StatusServiceUnavailable)
+	assertJSONError(t, response, "auth is not ready")
 	request(t, handler, http.MethodGet, "/ping", "", http.StatusOK)
 }
 
@@ -63,14 +84,13 @@ func TestReadyUsesItsOwnTimeoutAndReturns503(t *testing.T) {
 		t.Fatal(err)
 	}
 	t.Cleanup(func() { conn.Close() })
-	handler, err := NewHandlerWithTimeout(conn, 3*readyCheckTimeout)
-	if err != nil {
-		t.Fatal(err)
-	}
+	// Both Ledger and Auth hang: the checks run concurrently under one timeout,
+	// so the answer takes one readyCheckTimeout, not two.
+	handler := newHandler(t, conn, conn, 3*readyCheckTimeout)
 	started := time.Now()
 	response := request(t, handler, http.MethodGet, "/ready", "", http.StatusServiceUnavailable)
 	assertJSONError(t, response, "ledger is not ready")
-	if elapsed := time.Since(started); elapsed < readyCheckTimeout || elapsed > 2*readyCheckTimeout {
+	if elapsed := time.Since(started); elapsed < readyCheckTimeout || elapsed > readyCheckTimeout*3/2 {
 		t.Errorf("GET /ready took %s, want about %s", elapsed, readyCheckTimeout)
 	}
 }

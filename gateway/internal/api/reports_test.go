@@ -48,7 +48,7 @@ func TestReportSummaryValidatesDatesAndMethods(t *testing.T) {
 			fake := &fakeLedger{}
 			response := request(t, newGateway(t, fake), http.MethodGet, "/api/reports/summary?"+tc.query, "", http.StatusBadRequest)
 			assertJSONError(t, response, tc.wantError)
-			assertNoLedgerCalls(t, fake)
+			assertNoCalls(t, fake)
 		})
 	}
 	t.Run("reverse interval checked by Ledger", func(t *testing.T) {

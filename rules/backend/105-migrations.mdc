@@ -1,15 +1,20 @@
 ---
-description: SQL-миграции PostgreSQL Ledger, история версий, сохранность данных и проверка отката.
-globs: "ledger/migrations/*.sql"
+description: SQL-миграции PostgreSQL Ledger и Auth, история версий, сохранность данных и проверка отката.
+globs: "{ledger,auth}/migrations/*.sql"
 alwaysApply: false
 ---
 
-# Миграции PostgreSQL Ledger
+# Миграции PostgreSQL Ledger и Auth
 
-Миграции схемы приложения находятся в `ledger/migrations/`. Используйте SQL
-и Goose v3.21.1, закреплённый в README. Целевая БД — сервис `db` в `docker-compose.yml`, PostgreSQL 17.
-Сохраняйте последовательные имена `00001_budgets.sql`, `00002_expenses.sql`
-и далее; каждый файл содержит секции `-- +goose Up` и `-- +goose Down`.
+Миграции схемы Ledger находятся в `ledger/migrations/`, Auth — в `auth/migrations/`.
+Используйте SQL и Goose v3.21.1, закреплённый в README. Целевая БД — сервис `db`
+в `docker-compose.yml`, PostgreSQL 17; оба сервиса используют одну базу.
+Сохраняйте последовательные имена (`00001_budgets.sql`, `00002_expenses.sql`,
+`00001_users.sql` и далее); каждый файл содержит секции `-- +goose Up` и `-- +goose Down`.
+История версий Ledger хранится в таблице Goose по умолчанию `goose_db_version`,
+Auth — в `auth_goose_db_version` (флаг `-table auth_goose_db_version` во всех
+командах Goose для `auth/migrations`): номера версий двух цепочек независимы.
+Миграции Auth меняют только таблицу `users`, миграции Ledger её не затрагивают.
 
 ## История и схема
 
@@ -50,9 +55,10 @@ HTTP Ledger остаётся в сервисном слое. Не сужайте
 
 ## Применение
 
-Миграции применяются явно до запуска Ledger: `make migrate-up` с хоста
-(`DATABASE_URL` из `.env`) или одноразовым сервисом `migrate` в Docker Compose,
-от успешного завершения которого зависит сервис `ledger`. Фабрики `app.New`
+Миграции применяются явно до запуска Ledger и Auth: `make migrate-up` с хоста
+(`DATABASE_URL` из `.env`, обе цепочки) или одноразовыми сервисами `migrate`
+и `auth-migrate` в Docker Compose, от успешного завершения которых зависят
+сервисы `ledger` и `auth`. Auth при старте проверяет таблицу `users`. Фабрики `app.New`
 и `app.NewReporting` проверяют схему и отказывают в запуске при несовместимости;
 не добавляйте автоматическое изменение схемы или демонстрационные данные
 при старте приложения.
@@ -92,6 +98,9 @@ goose -dir ./ledger/migrations postgres "$DATABASE_URL" down
 экранировании строк. Согласуйте версию запускаемого приложения со схемой
 после отката. Текущие фабрики требуют схему миграции 3; после её отката
 перед запуском текущего кода снова выполните `up`.
+
+`Down` миграции Auth `00001_users.sql` удаляет таблицу `users` со всеми учётными
+записями (`make migrate-down-auth`); выданные токены остаются действительными до `exp`.
 
 Не добавляйте пустой `Down`, создающий видимость восстановления. Если безопасный
 откат невозможен, укажите причину и способ восстановления или исправляющей

@@ -1,7 +1,9 @@
 name: ledger
 
-# Стенд: db → migrate (Goose, одноразово) → ledger (gRPC :50051) → gateway (HTTP :8080).
+# Стенд: db → migrate и auth-migrate (Goose, одноразово) → ledger (gRPC :50051)
+# и auth (gRPC :50052) → gateway (HTTP :8080).
 # Значения подставляются из окружения shell или файла .env (см. .env.example).
+# JWT_SECRET обязателен: без него docker compose не запустит стенд.
 x-database-url: &database-url postgres://${DB_USER:-postgres}:${DB_PASS:-postgres}@db:5432/${DB_NAME:-cashapp}?sslmode=disable
 
 services:
@@ -54,18 +56,56 @@ services:
       start_interval: 1s
     restart: unless-stopped
 
+  # Миграции Auth (таблица users) с собственной историей версий auth_goose_db_version.
+  auth-migrate:
+    build:
+      context: ./auth
+      target: migrate
+    environment:
+      DATABASE_URL: *database-url
+    depends_on:
+      db:
+        condition: service_healthy
+
+  auth:
+    build: ./auth
+    environment:
+      DATABASE_URL: *database-url
+      AUTH_GRPC_PORT: ${AUTH_GRPC_PORT:-50052}
+      JWT_SECRET: "${JWT_SECRET:?set JWT_SECRET in .env, generate it with openssl rand -hex 32}"
+      JWT_TTL: ${JWT_TTL:-24h}
+      SHUTDOWN_TIMEOUT: ${SHUTDOWN_TIMEOUT:-5s}
+    # Порт gRPC не публикуется: Gateway обращается к auth внутри сети Compose.
+    depends_on:
+      db:
+        condition: service_healthy
+      auth-migrate:
+        condition: service_completed_successfully
+    healthcheck:
+      test: ["CMD", "./auth", "healthcheck"]
+      interval: 10s
+      timeout: 5s
+      retries: 3
+      start_period: 5s
+      start_interval: 1s
+    restart: unless-stopped
+
   gateway:
     build: ./gateway
     ports:
       - "${GATEWAY_PORT:-8080}:8080"
     environment:
       LEDGER_ADDR: ledger:${LEDGER_GRPC_PORT:-50051}
+      AUTH_ADDR: auth:${AUTH_GRPC_PORT:-50052}
+      JWT_SECRET: "${JWT_SECRET:?set JWT_SECRET in .env, generate it with openssl rand -hex 32}"
       REQUEST_TIMEOUT: ${REQUEST_TIMEOUT:-2s}
       SHUTDOWN_TIMEOUT: ${SHUTDOWN_TIMEOUT:-5s}
     depends_on:
       db:
         condition: service_healthy
       ledger:
+        condition: service_healthy
+      auth:
         condition: service_healthy
     healthcheck:
       test: ["CMD", "wget", "-qO-", "http://localhost:8080/ready"]

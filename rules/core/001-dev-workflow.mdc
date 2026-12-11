@@ -1,5 +1,5 @@
 ---
-description: Процесс разработки и проверки сервисов Gateway и Ledger на Go.
+description: Процесс разработки и проверки сервисов Gateway, Ledger и Auth на Go.
 globs: "**/*"
 alwaysApply: true
 ---
@@ -19,17 +19,20 @@ alwaysApply: true
 gofmt -l .
 (cd gateway && go test ./... && go vet ./...)
 (cd ledger && go test ./... && go vet ./...)
+(cd auth && go test ./... && go vet ./...)
 ```
 
 Вывод `gofmt -l .` должен быть пустым; перечисленные файлы отформатируйте через
 `gofmt -w`. Те же проверки выполняют `make vet` и `make test`. Сервисы имеют
 отдельные `go.mod`; корневого модуля нет.
-После изменения `proto/ledger/v1/ledger.proto` выполните `make proto`
-и сохраните обе сгенерированные копии.
-Для изменений запуска выполните `make run-ledger` (gRPC `go run ./cmd/ledger`)
-и `make run-gateway` (`go run .` из `gateway/`) либо `make compose-up`.
+После изменения `proto/ledger/v1/ledger.proto` или `proto/auth/v1/auth.proto`
+выполните `make proto` и сохраните все сгенерированные копии.
+Для изменений запуска выполните `make run-ledger` (gRPC `go run ./cmd/ledger`),
+`make run-auth` (gRPC `go run ./cmd/auth`) и `make run-gateway` (`go run .` из `gateway/`)
+либо `make compose-up`; `JWT_SECRET` должен быть задан в `.env`.
 Для Gateway проверьте HTTP-запрос `GET /ping` на порту 8080: статус 200 и JSON-строка `"pong"`,
-и `GET /ready`: 200 при работающем Ledger.
+`GET /ready`: 200 при работающих Ledger и Auth, и вызов прикладного эндпоинта
+с токеном из `POST /api/auth/login` и без него (401).
 Используйте стандартные инструменты Go; не добавляйте дублирующие линтеры и форматтеры.
 
 Сравнивайте результат с исходным состоянием. Ошибки проверок не подавляйте,

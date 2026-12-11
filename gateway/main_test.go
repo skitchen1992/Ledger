@@ -14,6 +14,7 @@ import (
 	"testing"
 	"time"
 
+	authv1 "github.com/skitchen1992/Ledger/gateway/auth/v1"
 	"github.com/skitchen1992/Ledger/gateway/internal/api"
 	ledgerv1 "github.com/skitchen1992/Ledger/gateway/ledger/v1"
 	"google.golang.org/grpc"
@@ -30,8 +31,9 @@ func TestServePingAndShutdown(t *testing.T) {
 	t.Cleanup(func() { listener.Close() })
 	ctx, cancel := context.WithCancel(context.Background())
 	t.Cleanup(cancel)
+	handler := testAPI(t)
 	finished := make(chan error, 1)
-	go func() { finished <- serve(ctx, listener, api.NewHandler(nil), time.Second) }()
+	go func() { finished <- serve(ctx, listener, handler, time.Second) }()
 	client := &http.Client{Timeout: 5 * time.Second}
 	response, err := client.Get("http://" + listener.Addr().String() + "/ping")
 	if err != nil {
@@ -111,7 +113,7 @@ func TestServeReturnsListenerFailure(t *testing.T) {
 		t.Fatal(err)
 	}
 	listener.Close()
-	if err := serve(context.Background(), listener, api.NewHandler(nil), time.Second); !errors.Is(err, net.ErrClosed) {
+	if err := serve(context.Background(), listener, testAPI(t), time.Second); !errors.Is(err, net.ErrClosed) {
 		t.Errorf("serve closed listener: %v, want net.ErrClosed", err)
 	}
 }
@@ -159,8 +161,10 @@ func TestRunRejectsInvalidConfigurationBeforeConnecting(t *testing.T) {
 	for _, tc := range []struct{ name, value, want string }{
 		{name: "REQUEST_TIMEOUT", value: "0s", want: "REQUEST_TIMEOUT must be a positive duration, for example 2s or 50ms"},
 		{name: "SHUTDOWN_TIMEOUT", value: "soon", want: "SHUTDOWN_TIMEOUT must be a positive duration, for example 5s or 500ms"},
+		{name: "JWT_SECRET", value: "", want: jwtSecretError},
+		{name: "JWT_SECRET", value: strings.Repeat("s", api.MinJWTSecretBytes-1), want: jwtSecretError},
 	} {
-		t.Run(tc.name, func(t *testing.T) {
+		t.Run(tc.name+" "+tc.value, func(t *testing.T) {
 			t.Setenv(tc.name, tc.value)
 			if err := run(context.Background()); err == nil || err.Error() != tc.want {
 				t.Errorf("run() error = %v, want %q", err, tc.want)
@@ -169,7 +173,7 @@ func TestRunRejectsInvalidConfigurationBeforeConnecting(t *testing.T) {
 	}
 }
 
-func TestCheckLedgerLogsHealthAtStartup(t *testing.T) {
+func TestCheckServiceLogsHealthAtStartup(t *testing.T) {
 	var output lockedBuffer
 	previous := log.Writer()
 	log.SetOutput(&output)
@@ -190,17 +194,53 @@ func TestCheckLedgerLogsHealthAtStartup(t *testing.T) {
 	}
 	t.Cleanup(func() { conn.Close() })
 
-	healthServer.SetServingStatus(ledgerv1.LedgerService_ServiceDesc.ServiceName, healthpb.HealthCheckResponse_SERVING)
-	checkLedger(context.Background(), conn, "ledger:50051")
-	if got := output.String(); !strings.Contains(got, "Gateway connected to Ledger gRPC at LEDGER_ADDR=ledger:50051") {
-		t.Errorf("log = %q, want the successful connection", got)
+	for _, tc := range []struct{ name, env, addr, service string }{
+		{name: "Ledger", env: "LEDGER_ADDR", addr: "ledger:50051", service: ledgerv1.LedgerService_ServiceDesc.ServiceName},
+		{name: "Auth", env: "AUTH_ADDR", addr: "auth:50052", service: authv1.AuthService_ServiceDesc.ServiceName},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			output.Reset()
+			healthServer.SetServingStatus(tc.service, healthpb.HealthCheckResponse_SERVING)
+			checkService(context.Background(), conn, tc.name, tc.env, tc.addr, tc.service)
+			if got, want := output.String(), "Gateway connected to "+tc.name+" gRPC at "+tc.env+"="+tc.addr; !strings.Contains(got, want) {
+				t.Errorf("log = %q, want %q", got, want)
+			}
+			output.Reset()
+			healthServer.SetServingStatus(tc.service, healthpb.HealthCheckResponse_NOT_SERVING)
+			checkService(context.Background(), conn, tc.name, tc.env, tc.addr, tc.service)
+			if got := output.String(); !strings.Contains(got, "is not ready yet") || !strings.Contains(got, "NOT_SERVING") {
+				t.Errorf("log = %q, want a not-ready warning", got)
+			}
+		})
 	}
-	output.Reset()
-	healthServer.SetServingStatus(ledgerv1.LedgerService_ServiceDesc.ServiceName, healthpb.HealthCheckResponse_NOT_SERVING)
-	checkLedger(context.Background(), conn, "ledger:50051")
-	if got := output.String(); !strings.Contains(got, "is not ready yet") || !strings.Contains(got, "NOT_SERVING") {
-		t.Errorf("log = %q, want a not-ready warning", got)
+}
+
+const jwtSecretError = "JWT_SECRET must be at least 32 bytes long; generate one with: openssl rand -hex 32"
+
+func TestJWTSecretConfiguration(t *testing.T) {
+	secret := strings.Repeat("s", api.MinJWTSecretBytes)
+	t.Setenv("JWT_SECRET", secret)
+	if got, err := jwtSecretFromEnv(); err != nil || string(got) != secret {
+		t.Errorf("JWT secret = %q, err = %v; want the configured value", got, err)
 	}
+	if err := os.Unsetenv("JWT_SECRET"); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := jwtSecretFromEnv(); err == nil || err.Error() != jwtSecretError {
+		t.Errorf("unset JWT_SECRET: err = %v, want %q", err, jwtSecretError)
+	}
+}
+
+// testAPI returns the API handler without service connections: enough for /ping.
+func testAPI(t *testing.T) http.Handler {
+	t.Helper()
+	handler, err := api.NewHandler(api.Config{
+		JWTSecret: []byte(strings.Repeat("s", api.MinJWTSecretBytes)), RequestTimeout: time.Second,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	return handler
 }
 
 type lockedBuffer struct {

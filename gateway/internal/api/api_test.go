@@ -169,7 +169,7 @@ func TestInvalidJSONIsRejectedBeforeCallingLedger(t *testing.T) {
 				if got := decodeResponse[map[string]string](t, response)["error"]; !strings.HasPrefix(got, "invalid JSON: ") {
 					t.Errorf("error = %q, want invalid JSON description", got)
 				}
-				assertNoLedgerCalls(t, fake)
+				assertNoCalls(t, fake)
 			})
 		}
 	}
@@ -207,13 +207,13 @@ func TestUnexpectedBodyReadFailureReturns500WithoutCallingLedger(t *testing.T) {
 			fake := &fakeLedger{}
 			response := httptest.NewRecorder()
 			reader := io.MultiReader(strings.NewReader(tc.body), brokenBodyReader{})
-			newGateway(t, fake).ServeHTTP(response, httptest.NewRequest(http.MethodPost, tc.path, reader))
+			newGateway(t, fake).ServeHTTP(response, authorize(t, httptest.NewRequest(http.MethodPost, tc.path, reader)))
 			if response.Code != http.StatusInternalServerError {
 				t.Fatalf("status = %d, want 500: %s", response.Code, response.Body.String())
 			}
 			assertContentType(t, response)
 			assertJSONError(t, response, "internal server error")
-			assertNoLedgerCalls(t, fake)
+			assertNoCalls(t, fake)
 		})
 	}
 }
@@ -232,10 +232,11 @@ func TestConcurrentRequestsShareTheLedgerConnection(t *testing.T) {
 	)
 	for i := 0; i < 50; i++ {
 		workers.Add(1)
+		req := authorize(t, httptest.NewRequest(http.MethodPost, "/api/transactions", strings.NewReader(`{"amount":1,"category":"еда"}`)))
 		go func() {
 			defer workers.Done()
 			response := httptest.NewRecorder()
-			handler.ServeHTTP(response, httptest.NewRequest(http.MethodPost, "/api/transactions", strings.NewReader(`{"amount":1,"category":"еда"}`)))
+			handler.ServeHTTP(response, req)
 			var tx transactionJSON
 			if response.Code != http.StatusCreated || json.Unmarshal(response.Body.Bytes(), &tx) != nil {
 				t.Errorf("concurrent POST = %d %s", response.Code, response.Body.String())
@@ -285,7 +286,7 @@ func TestEveryRequestLogsMethodPathAndDuration(t *testing.T) {
 func TestResponseWriteFailureIsLoggedWithoutRetry(t *testing.T) {
 	output := captureLog(t)
 	response := &brokenResponseWriter{header: make(http.Header)}
-	newTestHandler(t).ServeHTTP(response, httptest.NewRequest(http.MethodGet, "/api/transactions", nil))
+	newTestHandler(t).ServeHTTP(response, authorize(t, httptest.NewRequest(http.MethodGet, "/api/transactions", nil)))
 	if response.writes != 1 || response.headers != 1 {
 		t.Errorf("body writes = %d, header writes = %d; want one each", response.writes, response.headers)
 	}
@@ -301,7 +302,8 @@ func request(t *testing.T, handler http.Handler, method, path, body string, stat
 	if body != "" {
 		req.Header.Set("Content-Type", "application/json")
 	}
-	handler.ServeHTTP(response, req)
+	// Public endpoints ignore the token; protected ones need it to reach Ledger.
+	handler.ServeHTTP(response, authorize(t, req))
 	if response.Code != status {
 		t.Fatalf("%s %s status = %d, want %d: %s", method, path, response.Code, status, response.Body.String())
 	}

@@ -1,0 +1,47 @@
+syntax = "proto3";
+
+// Контракт между Gateway (gRPC-клиент) и Auth (gRPC-сервер).
+// Код генерируется командой `make proto` с paths=source_relative в auth/auth/v1
+// и gateway/auth/v1. Каждый сервис импортирует свою копию пакета authv1.
+//
+// Auth подписывает access-токен JWT алгоритмом HS256 общим секретом JWT_SECRET:
+// iss = "ledger-auth", sub = ID пользователя, username, iat, exp.
+// Gateway проверяет подпись, iss и exp тем же секретом без вызова Auth.
+package auth.v1;
+
+option go_package = "github.com/skitchen1992/Ledger/proto/auth/v1;authv1";
+
+message RegisterRequest {
+  // Логин: 3–64 символа (буквы, цифры, . _ - @ +); хранится в нижнем регистре.
+  string username = 1;
+  // Пароль: 8–72 байта; хранится только хеш bcrypt.
+  string password = 2;
+}
+
+message RegisterResponse {
+  int64 user_id = 1;
+  // Логин в нормализованном виде (нижний регистр, без пробелов по краям).
+  string username = 2;
+}
+
+message LoginRequest {
+  string username = 1;
+  string password = 2;
+}
+
+message LoginResponse {
+  // Подписанный JWT для заголовка `Authorization: Bearer <access_token>`.
+  string access_token = 1;
+  // Всегда "Bearer".
+  string token_type = 2;
+  // Срок действия токена в секундах (JWT_TTL).
+  int64 expires_in = 3;
+}
+
+// AuthService регистрирует пользователей и выдаёт JWT. Ошибки возвращаются
+// статусами gRPC: InvalidArgument — невалидные данные, AlreadyExists — логин
+// занят, Unauthenticated — неверный логин или пароль, Internal — прочие сбои.
+service AuthService {
+  rpc Register(RegisterRequest) returns (RegisterResponse);
+  rpc Login(LoginRequest) returns (LoginResponse);
+}
