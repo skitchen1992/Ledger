@@ -107,8 +107,17 @@ func TestSQLBulkImportDeadlineKeepsCommittedRowsAndReleasesConnections(t *testin
 	if summary.Accepted != 1 || summary.Rejected != 1 || len(summary.Errors) != 1 || summary.Errors[0].Index != 1 {
 		t.Fatalf("partial summary = %+v, want element 0 accepted and element 1 rejected", summary)
 	}
+	// database/sql rolls back a transaction whose context has ended in its own
+	// goroutine (Tx.awaitDone): the worker's deferred Rollback gets sql.ErrTxDone,
+	// and the connection reaches the pool shortly after the import returns. The
+	// advisory lock is still held here, so a worker still waiting for it or a
+	// transaction that is never rolled back keeps its connection and fails the wait.
+	releaseDeadline := time.Now().Add(2 * time.Second)
+	for f.db.Stats().InUse > 1 && time.Now().Before(releaseDeadline) {
+		time.Sleep(time.Millisecond)
+	}
 	if inUse := f.db.Stats().InUse; inUse != 1 {
-		t.Fatalf("import returned with worker connections in use: %d, want only the lock transaction", inUse)
+		t.Fatalf("worker connections still in use 2s after the import returned: %d, want only the lock transaction", inUse)
 	}
 	if err := lock.Rollback(); err != nil {
 		t.Fatal(err)
