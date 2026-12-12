@@ -1,7 +1,7 @@
 name: ledger
 
-# Стенд: db → migrate и auth-migrate (Goose, одноразово) → ledger (gRPC :50051)
-# и auth (gRPC :50052) → gateway (HTTP :8080).
+# Стенд: db и redis → migrate и auth-migrate (Goose, одноразово) → ledger (gRPC :50051,
+# кеш отчёта в Redis) и auth (gRPC :50052) → gateway (HTTP :8080).
 # Значения подставляются из окружения shell или файла .env (см. .env.example).
 # JWT_SECRET обязателен: без него docker compose не запустит стенд.
 x-database-url: &database-url postgres://${DB_USER:-postgres}:${DB_PASS:-postgres}@db:5432/${DB_NAME:-cashapp}?sslmode=disable
@@ -41,9 +41,13 @@ services:
       DATABASE_URL: *database-url
       LEDGER_GRPC_PORT: ${LEDGER_GRPC_PORT:-50051}
       SHUTDOWN_TIMEOUT: ${SHUTDOWN_TIMEOUT:-5s}
+      # Кеш сумм отчёта (TTL 30 секунд); попадания и промахи видны в логе ledger.
+      REDIS_ADDR: redis:6379
     # Порт gRPC не публикуется: Gateway обращается к ledger внутри сети Compose.
     depends_on:
       db:
+        condition: service_healthy
+      redis:
         condition: service_healthy
       migrate:
         condition: service_completed_successfully
@@ -116,11 +120,10 @@ services:
       start_interval: 1s
     restart: unless-stopped
 
-  # Кэш отчётов для необязательного HTTP Ledger (cmd/ledger-http) на хосте.
-  # В стенд по умолчанию не входит: docker compose up -d redis.
+  # Кеш отчётов Ledger. Порт на 127.0.0.1 — для make run-ledger, HTTP Ledger
+  # (cmd/ledger-http) на хосте и интеграционных тестов.
   redis:
     image: redis:7-alpine
-    profiles: ["cache"]
     ports:
       - "127.0.0.1:${REDIS_PORT:-6379}:6379"
     volumes:
@@ -130,6 +133,7 @@ services:
       interval: 2s
       timeout: 3s
       retries: 15
+    restart: unless-stopped
 
 volumes:
   postgres_data:

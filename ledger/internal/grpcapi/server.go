@@ -4,6 +4,7 @@
 package grpcapi
 
 import (
+	"bytes"
 	"context"
 	"errors"
 	"log"
@@ -75,11 +76,26 @@ func (s *Server) GetReportSummary(ctx context.Context, request *ledgerv1.ReportS
 	if err != nil {
 		return nil, statusError(ctx, "GetReportSummary", err)
 	}
-	totals := make(map[string]float64, len(summary.Categories))
-	for _, total := range summary.Categories {
-		totals[total.Category] = total.Amount
+	response := &ledgerv1.ReportSummaryResponse{
+		From: summary.From, To: summary.To, Total: summary.Total,
+		Categories: make([]*ledgerv1.CategoryReport, 0, len(summary.Categories)),
 	}
-	return &ledgerv1.ReportSummaryResponse{Totals: totals}, nil
+	for _, category := range summary.Categories {
+		response.Categories = append(response.Categories, &ledgerv1.CategoryReport{
+			Category: category.Category, Amount: category.Amount,
+			Limit: category.Limit, BudgetPercent: category.BudgetPercent,
+		})
+	}
+	return response, nil
+}
+
+// ExportTransactionsCSV returns the whole history as one CSV file.
+func (s *Server) ExportTransactionsCSV(ctx context.Context, _ *emptypb.Empty) (*ledgerv1.CSVFile, error) {
+	var content bytes.Buffer
+	if err := s.service.ExportTransactionsCSV(ctx, &content); err != nil {
+		return nil, statusError(ctx, "ExportTransactionsCSV", err)
+	}
+	return &ledgerv1.CSVFile{Content: content.Bytes()}, nil
 }
 
 // ImportTransactions returns rejected elements in the summary. An interrupted

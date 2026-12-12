@@ -17,7 +17,8 @@ message Transaction {
   double amount = 2;
   string category = 3;
   string description = 4;
-  // Дата YYYY-MM-DD; для Gateway необязательна и может быть произвольной строкой.
+  // Дата YYYY-MM-DD. Записи до появления проверки даты могут хранить
+  // пустую или произвольную строку; в отчёт по датам они не попадают.
   string date = 5;
 }
 
@@ -31,6 +32,7 @@ message CreateTransactionRequest {
   double amount = 1;
   string category = 2;
   string description = 3;
+  // Обязательная дата YYYY-MM-DD.
   string date = 4;
 }
 
@@ -56,9 +58,33 @@ message ReportSummaryRequest {
   string to = 2;
 }
 
-// Суммы расходов по категориям за интервал.
+// Строка отчёта: расходы категории за интервал и её бюджет.
+message CategoryReport {
+  string category = 1;
+  // Сумма расходов категории за интервал.
+  double amount = 2;
+  // Лимит бюджета категории; не задан, если бюджета нет.
+  optional double limit = 3;
+  // amount / limit * 100, округлённый до сотых; не задан, если бюджета нет.
+  optional double budget_percent = 4;
+}
+
+// Отчёт за интервал: общий итог и категории по алфавиту. В отчёт входят
+// категории с расходами за интервал и все категории с бюджетом (сумма 0).
 message ReportSummaryResponse {
-  map<string, double> totals = 1;
+  // Прежний ответ «категория → сумма» заменён полями ниже.
+  reserved 1;
+  reserved "totals";
+  string from = 2;
+  string to = 3;
+  // Сумма всех расходов за интервал.
+  double total = 4;
+  repeated CategoryReport categories = 5;
+}
+
+// CSV-файл в UTF-8.
+message CSVFile {
+  bytes content = 1;
 }
 
 message ImportTransactionsRequest {
@@ -96,4 +122,6 @@ service LedgerService {
   // Конкурентный импорт для POST /api/transactions/bulk. Отказы отдельных
   // элементов входят в ответ; прерывание по дедлайну завершает вызов ошибкой.
   rpc ImportTransactions(ImportTransactionsRequest) returns (ImportTransactionsResponse);
+  // Все транзакции в CSV (id,date,category,amount,description) в порядке добавления.
+  rpc ExportTransactionsCSV(google.protobuf.Empty) returns (CSVFile);
 }

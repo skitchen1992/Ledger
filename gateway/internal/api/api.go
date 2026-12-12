@@ -98,6 +98,12 @@ func (h *handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		default:
 			methodNotAllowed(w, r, "GET, POST")
 		}
+	case "/api/transactions/export.csv":
+		if r.Method != http.MethodGet {
+			methodNotAllowed(w, r, "GET")
+			return
+		}
+		h.exportTransactionsCSV(w, r)
 	case "/api/transactions/bulk":
 		if r.Method != http.MethodPost {
 			methodNotAllowed(w, r, "POST")
@@ -176,11 +182,23 @@ func (h *handler) reportSummary(w http.ResponseWriter, r *http.Request) {
 		writeGRPCError(w, r, err, ledgerErrorResponse)
 		return
 	}
-	totals := summary.GetTotals()
-	if totals == nil {
-		totals = map[string]float64{}
+	writeJSON(w, r, http.StatusOK, reportResponse(summary))
+}
+
+// exportTransactionsCSV returns Ledger's CSV as a downloadable file; errors
+// keep the JSON format of every other endpoint.
+func (h *handler) exportTransactionsCSV(w http.ResponseWriter, r *http.Request) {
+	file, err := h.ledger.ExportTransactionsCSV(r.Context(), &emptypb.Empty{})
+	if err != nil {
+		writeGRPCError(w, r, err, ledgerErrorResponse)
+		return
 	}
-	writeJSON(w, r, http.StatusOK, totals)
+	w.Header().Set("Content-Type", "text/csv; charset=utf-8")
+	w.Header().Set("Content-Disposition", `attachment; filename="transactions.csv"`)
+	w.WriteHeader(http.StatusOK)
+	if _, err := w.Write(file.GetContent()); err != nil {
+		log.Printf("write %s response: %v", r.URL.Path, err)
+	}
 }
 
 func methodNotAllowed(w http.ResponseWriter, r *http.Request, allow string) {

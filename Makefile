@@ -69,8 +69,8 @@ proto: ## Сгенерировать gRPC-код: ledger.proto в ledger/ и gat
 		--go-grpc_out=./gateway --go-grpc_opt=paths=source_relative \
 		$(LEDGER_PROTO) $(AUTH_PROTO)
 
-db-up: ## Поднять PostgreSQL из compose и дождаться healthcheck
-	$(COMPOSE) up -d --wait db
+db-up: ## Поднять PostgreSQL и Redis из compose и дождаться healthcheck
+	$(COMPOSE) up -d --wait db redis
 
 migrate-up: db-up ## Применить миграции Goose Ledger и Auth к DATABASE_URL
 	$(GOOSE) -dir $(MIGRATIONS_DIR) postgres "$(DATABASE_URL)" up
@@ -90,14 +90,14 @@ migrate-status: db-up ## Показать состояние миграций Le
 	$(GOOSE) -dir $(MIGRATIONS_DIR) postgres "$(DATABASE_URL)" status
 	$(GOOSE) -table $(AUTH_GOOSE_TABLE) -dir $(AUTH_MIGRATIONS_DIR) postgres "$(DATABASE_URL)" status
 
-compose-up: ## Собрать и поднять db + миграции + ledger + auth + gateway, дождаться healthcheck
+compose-up: ## Собрать и поднять db + redis + миграции + ledger + auth + gateway, дождаться healthcheck
 	$(COMPOSE) up -d --build --wait
 
 compose-down: ## Остановить и удалить контейнеры (том с данными сохраняется)
 	$(COMPOSE) down
 
-logs: ## Поток логов gateway, ledger, auth и db
-	$(COMPOSE) logs -f --tail=100 gateway ledger auth db
+logs: ## Поток логов gateway, ledger, auth, db и redis
+	$(COMPOSE) logs -f --tail=100 gateway ledger auth db redis
 
 ps: ## Состояние контейнеров стенда
 	$(COMPOSE) ps -a

@@ -60,6 +60,7 @@ func TestAllAPIOperationsPropagateRequestTimeoutToLedger(t *testing.T) {
 		{http.MethodPost, "/api/transactions", `{"category":"еда","amount":1}`},
 		{http.MethodPost, "/api/transactions/bulk?workers=2", `[{"category":"еда","amount":1},{"category":"книги","amount":1}]`},
 		{http.MethodGet, "/api/reports/summary?from=2026-11-01&to=2026-11-10", ""},
+		{http.MethodGet, "/api/transactions/export.csv", ""},
 	} {
 		t.Run(tc.method+" "+tc.path, func(t *testing.T) {
 			ledger := newWaitingLedger()

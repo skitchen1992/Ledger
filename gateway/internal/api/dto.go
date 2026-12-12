@@ -44,6 +44,24 @@ type BudgetResponse struct {
 	Limit    float64 `json:"limit"`
 }
 
+// ReportResponse — отчёт GET /api/reports/summary: итог за интервал и категории
+// по алфавиту (с расходами за интервал и все категории с бюджетом).
+type ReportResponse struct {
+	From       string                   `json:"from"`
+	To         string                   `json:"to"`
+	Total      float64                  `json:"total"`
+	Categories []CategoryReportResponse `json:"categories"`
+}
+
+// CategoryReportResponse — строка отчёта. limit и budget_percent (доля лимита,
+// потраченная за интервал, в процентах) есть только у категорий с бюджетом.
+type CategoryReportResponse struct {
+	Category      string   `json:"category"`
+	Amount        float64  `json:"amount"`
+	Limit         *float64 `json:"limit,omitempty"`
+	BudgetPercent *float64 `json:"budget_percent,omitempty"`
+}
+
 // readyResponse — тело успешного GET /ready.
 type readyResponse struct {
 	Status string `json:"status"`
@@ -60,6 +78,21 @@ func transactionResponse(tx *ledgerv1.Transaction) TransactionResponse {
 		ID: int(tx.GetId()), Amount: tx.GetAmount(), Category: tx.GetCategory(),
 		Description: tx.GetDescription(), Date: tx.GetDate(),
 	}
+}
+
+func reportResponse(summary *ledgerv1.ReportSummaryResponse) ReportResponse {
+	response := ReportResponse{
+		From: summary.GetFrom(), To: summary.GetTo(), Total: summary.GetTotal(),
+		Categories: make([]CategoryReportResponse, 0, len(summary.GetCategories())),
+	}
+	for _, category := range summary.GetCategories() {
+		// Limit and BudgetPercent are nil for a category without a budget.
+		response.Categories = append(response.Categories, CategoryReportResponse{
+			Category: category.GetCategory(), Amount: category.GetAmount(),
+			Limit: category.Limit, BudgetPercent: category.BudgetPercent,
+		})
+	}
+	return response
 }
 
 func (r CreateBudgetRequest) toProto() *ledgerv1.CreateBudgetRequest {

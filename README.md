@@ -62,9 +62,10 @@ HTTP-клиент ──HTTP :8080──▶ Gateway ──gRPC :50051──▶ L
     сообщений, вызов сервиса, перевод доменных ошибок в коды gRPC, лог вызовов;
   - `cmd/ledger/` — gRPC-сервер на `0.0.0.0:$LEDGER_GRPC_PORT` с health-сервисом
     и командой `ledger healthcheck`;
-  - `app/` — фабрики сервиса и владение подключениями; `internal/db/` — пул PostgreSQL;
-  - `cmd/ledger-http/`, `internal/httpapi/`, `internal/cache/` — необязательный
-    прежний HTTP Ledger на 8081 со строгой валидацией и Redis-кэшем отчёта;
+  - `app/` — фабрики сервиса и владение подключениями; `internal/db/` — пул PostgreSQL,
+    `internal/cache/` — Redis-кеш сумм отчёта;
+  - `cmd/ledger-http/`, `internal/httpapi/` — необязательный прежний HTTP Ledger
+    на 8081 со строгой валидацией;
   - `migrations/` — SQL-миграции Goose;
   - `ledger.go` — прежнее хранилище в памяти с сохранённым API.
 - `auth/` — модуль Auth (подробнее — [auth/README.md](auth/README.md)):
@@ -85,9 +86,10 @@ Gateway не импортирует модули Ledger и Auth: вход в н�
 Каждый сервис импортирует свои локальные сгенерированные пакеты `ledgerv1`
 и `authv1`, поэтому общий модуль для кода protobuf не нужен.
 
-Ledger обслуживает Gateway через `app.New(ctx)`: PostgreSQL без Redis
-и прежняя совместимая валидация Gateway (необязательная и произвольная дата,
-суммы без округления, порядок расходов `id ASC`). Подробности слоёв:
+Ledger обслуживает Gateway через `app.New(ctx)`: PostgreSQL, Redis-кеш отчёта
+(если задан `REDIS_ADDR`, в Compose — всегда) и валидация Gateway: обязательная
+дата `YYYY-MM-DD`, положительные суммы без округления, порядок расходов `id ASC`.
+Подробности слоёв:
 [ledger/README.md](ledger/README.md), [gateway/README.md](gateway/README.md).
 
 ## gRPC-контракт и генерация кода
@@ -100,13 +102,15 @@ Ledger обслуживает Gateway через `app.New(ctx)`: PostgreSQL бе
 | `ListTransactions` | `google.protobuf.Empty` → `ListTransactionsResponse` | `GET /api/transactions` |
 | `SetBudget` | `CreateBudgetRequest` → `Budget` | `POST /api/budgets` |
 | `ListBudgets` | `google.protobuf.Empty` → `ListBudgetsResponse` | `GET /api/budgets` |
-| `GetReportSummary` | `ReportSummaryRequest{from, to}` → `ReportSummaryResponse{map<string,double> totals}` | `GET /api/reports/summary` |
+| `GetReportSummary` | `ReportSummaryRequest{from, to}` → `ReportSummaryResponse{from, to, total, categories[{category, amount, optional limit, optional budget_percent}]}` | `GET /api/reports/summary` |
 | `ImportTransactions` | `ImportTransactionsRequest{transactions, optional workers}` → `ImportTransactionsResponse` | `POST /api/transactions/bulk` |
+| `ExportTransactionsCSV` | `google.protobuf.Empty` → `CSVFile{bytes content}` | `GET /api/transactions/export.csv` |
 
 Поля сообщений повторяют доменные модели: `Transaction{id, amount, category,
 description, date}`, `Budget{category, limit}`; суммы — `double`, дата — строка.
-`ImportTransactions` добавлен к пяти обязательным методам, чтобы пакетный импорт
-тоже шёл через gRPC: пул воркеров остаётся в Ledger. Отказ отдельного элемента
+`ImportTransactions` и `ExportTransactionsCSV` добавлены к пяти обязательным методам,
+чтобы пакетный импорт и экспорт тоже шли через gRPC: пул воркеров и формирование
+CSV остаются в Ledger. Отказ отдельного элемента
 возвращается в ответе (`index`, `code`, `message`), а не ошибкой всего вызова.
 
 `AuthService` в `proto/auth/v1/auth.proto`:
@@ -249,8 +253,9 @@ bcrypt с cost 10, пароль не хранится) и подписывает
 | `GATEWAY_ADDR` | `:8080` | Gateway | Адрес HTTP-сервера внутри процесса |
 | `REQUEST_TIMEOUT` | `2s` | Gateway | Таймаут HTTP-запроса и дедлайн gRPC-вызова |
 | `SHUTDOWN_TIMEOUT` | `5s` | Gateway, Ledger, Auth | Сколько ждать активные запросы при остановке |
-| `REDIS_PORT` | `6379` | Compose | Порт Redis на `127.0.0.1` (профиль `cache`) |
-| `REDIS_ADDR`, `REDIS_DB`, `REDIS_PASSWORD` | `localhost:6379`, `0`, пусто | HTTP Ledger | Подключение к Redis |
+| `REDIS_PORT` | `6379` | Compose | Порт Redis на `127.0.0.1` |
+| `REDIS_ADDR` | не задан (в `.env.example` — `localhost:6379`) | Ledger, HTTP Ledger | Адрес Redis. gRPC Ledger без него работает без кеша отчёта, HTTP Ledger берёт `localhost:6379`. В Compose: `redis:6379` |
+| `REDIS_DB`, `REDIS_PASSWORD` | `0`, пусто | Ledger, HTTP Ledger | Номер базы и пароль Redis |
 | `LEDGER_HTTP_ADDR` | `:8081` | HTTP Ledger | Адрес необязательного HTTP Ledger |
 
 Длительности — положительные Go duration (`500ms`, `2s`); неверное значение
@@ -269,7 +274,7 @@ bcrypt с cost 10, пароль не хранится) и подписывает
 | `make vet` | `gofmt -l` и `go vet ./...` во всех модулях |
 | `make proto-tools` | Установить `protoc-gen-go` и `protoc-gen-go-grpc` |
 | `make proto` | Сгенерировать код из `proto/` во все модули |
-| `make migrate-up` | Поднять `db`, применить миграции Goose Ledger и Auth для `DATABASE_URL`, показать статус |
+| `make migrate-up` | Поднять `db` и `redis`, применить миграции Goose Ledger и Auth для `DATABASE_URL`, показать статус |
 | `make migrate-down` / `make migrate-down-auth` | Откатить последнюю миграцию Ledger / Auth |
 | `make migrate-status` | Статус миграций Ledger и Auth |
 | `make compose-up` / `make compose-down` | Собрать и поднять стенд с ожиданием healthcheck / остановить и удалить контейнеры (том сохраняется) |
@@ -286,14 +291,14 @@ Goose v3.21.1 запускается через `go run` (только драй�
 | --- | --- | --- | --- |
 | `db` | `postgres:17-alpine` | `127.0.0.1:${DB_PORT}` | PostgreSQL, том `postgres_data`, healthcheck `pg_isready` |
 | `migrate` | `./ledger`, этап `migrate` | — | `goose -dir /migrations postgres "$DATABASE_URL" up`, затем выход с кодом 0 |
-| `ledger` | `./ledger` | — | gRPC :50051 только в сети Compose, healthcheck `./ledger healthcheck` |
+| `ledger` | `./ledger` | — | gRPC :50051 только в сети Compose, `REDIS_ADDR=redis:6379`, healthcheck `./ledger healthcheck` |
 | `auth-migrate` | `./auth`, этап `migrate` | — | `goose -table auth_goose_db_version -dir /migrations postgres "$DATABASE_URL" up`, затем выход с кодом 0 |
 | `auth` | `./auth` | — | gRPC :50052 только в сети Compose, `JWT_SECRET`, `JWT_TTL`, healthcheck `./auth healthcheck` |
 | `gateway` | `./gateway` | `${GATEWAY_PORT}:8080` | HTTP API, `LEDGER_ADDR=ledger:50051`, `AUTH_ADDR=auth:50052`, `JWT_SECRET`, healthcheck `wget -qO- http://localhost:8080/ready` |
-| `redis` | `redis:7-alpine` | `127.0.0.1:${REDIS_PORT}` | Профиль `cache`: только для HTTP Ledger и интеграционных тестов |
+| `redis` | `redis:7-alpine` | `127.0.0.1:${REDIS_PORT}` | Кеш отчёта Ledger, том `redis_data`, healthcheck `redis-cli ping` |
 
 Порядок старта задают `depends_on`: `migrate` и `auth-migrate` ждут `healthy` у `db`,
-`ledger` — `db` и успешного завершения `migrate`, `auth` — `db` и `auth-migrate`,
+`ledger` — `db`, `redis` и успешного завершения `migrate`, `auth` — `db` и `auth-migrate`,
 `gateway` — `db` и `healthy` у `ledger` и `auth`. Если миграция не применилась,
 соответствующий сервис не стартует. Приложения работают с
 `restart: unless-stopped`. Dockerfile двухэтапные: `golang:1.24-alpine` собирает
@@ -343,15 +348,17 @@ curl -i http://localhost:8080/api/transactions -H "$AUTH"
 curl -i 'http://localhost:8080/api/reports/summary?from=2026-11-01&to=2026-11-30' -H "$AUTH"
 curl -i -X POST 'http://localhost:8080/api/transactions/bulk?workers=2' -H "$AUTH" \
   -H 'Content-Type: application/json' \
-  -d '[{"amount":30,"category":"grpc-еда","date":"2026-11-07"},{"amount":0,"category":"grpc-еда"},{"amount":100,"category":"grpc-еда"}]'
+  -d '[{"amount":30,"category":"grpc-еда","date":"2026-11-07"},{"amount":0,"category":"grpc-еда","date":"2026-11-07"},{"amount":100,"category":"grpc-еда","date":"2026-11-08"}]'
+curl -i http://localhost:8080/api/transactions/export.csv -H "$AUTH"
 docker compose exec db psql -U postgres -d cashapp -c 'TABLE budgets; TABLE expenses;'
 ```
 
 Ожидаются: `200` `"pong"`; `200` `{"status":"ready"}`; `201`; `200` со списком
 бюджетов; `201` с назначенным `id`; `200` со списком транзакций; `200` с
-`"grpc-еда":450`; `200` и
-`{"accepted":1,"rejected":2,"errors":[{"index":1,"error":"transaction amount must be a positive finite number"},{"index":2,"error":"budget exceeded"}]}`.
-Строки видны в таблицах `budgets` и `expenses`.
+`{"category":"grpc-еда","amount":450,"limit":500,"budget_percent":90}` среди категорий;
+`200` и
+`{"accepted":1,"rejected":2,"errors":[{"index":1,"error":"transaction amount must be a positive finite number"},{"index":2,"error":"budget exceeded"}]}`;
+`200` с CSV. Строки видны в таблицах `budgets` и `expenses`.
 
 Коды ошибок:
 
@@ -360,10 +367,12 @@ docker compose exec db psql -U postgres -d cashapp -c 'TABLE budgets; TABLE expe
 curl -i http://localhost:8080/api/transactions
 # 409 — превышение бюджета
 curl -i -X POST http://localhost:8080/api/transactions -H "$AUTH" \
-  -H 'Content-Type: application/json' -d '{"amount":100,"category":"grpc-еда"}'
+  -H 'Content-Type: application/json' -d '{"amount":100,"category":"grpc-еда","date":"2026-11-09"}'
 # 400 — валидация в Ledger (InvalidArgument) и ошибка JSON в Gateway
 curl -i -X POST http://localhost:8080/api/transactions -H "$AUTH" \
-  -H 'Content-Type: application/json' -d '{"amount":0,"category":"grpc-еда"}'
+  -H 'Content-Type: application/json' -d '{"amount":0,"category":"grpc-еда","date":"2026-11-06"}'
+curl -i -X POST http://localhost:8080/api/transactions -H "$AUTH" \
+  -H 'Content-Type: application/json' -d '{"amount":10,"category":"grpc-еда","date":"06.11.2026"}'
 curl -i -X POST http://localhost:8080/api/transactions -H "$AUTH" \
   -H 'Content-Type: application/json' -d '{"amount":"x"}'
 curl -i 'http://localhost:8080/api/reports/summary?from=2026-11-30&to=2026-11-01' -H "$AUTH"
@@ -427,9 +436,10 @@ goose -dir ./ledger/migrations postgres "$DATABASE_URL" status
 `00001_budgets.sql` и `00002_expenses.sql` создают таблицы и индекс
 `(category, date)`. `00003_gateway_compatibility.sql` расширяет денежные поля
 до `NUMERIC` без заданных точности и масштаба и меняет дату на `TEXT`: Gateway
-сохраняет положительные конечные `float64` без округления до копеек и
-необязательные/произвольные строковые даты; существующие даты остаются
-в формате `YYYY-MM-DD`. Для строк с NUL (`\u0000`) репозиторий обратимо
+сохраняет положительные конечные `float64` без округления до копеек; существующие
+даты остаются в формате `YYYY-MM-DD`. Раньше Gateway принимал и пустые или
+произвольные даты — такие строки остаются в таблице и читаются без изменений,
+новые транзакции без корректной даты Ledger отклоняет. Для строк с NUL (`\u0000`) репозиторий обратимо
 экранирует NUL и обратные слеши.
 
 Откат последней миграции — `make migrate-down`, всех миграций —
@@ -485,24 +495,95 @@ Middleware буферизует ответ до завершения обраб�
 
 ## Сводка расходов
 
-`GET /api/reports/summary?from=YYYY-MM-DD&to=YYYY-MM-DD` возвращает суммы
-расходов по категориям, обе границы включаются: `{"еда":1234.56,"транспорт":789}`,
-без расходов — `{}`. Некорректная или отсутствующая дата — `400` от Gateway,
-`from > to` — `400` от Ledger (`InvalidArgument`). Учитываются только расходы
-с корректной датой `YYYY-MM-DD`; произвольные и пустые даты остаются в истории
-и бюджете.
+`GET /api/reports/summary?from=YYYY-MM-DD&to=YYYY-MM-DD` возвращает траты
+по категориям за период (обе границы включаются), общий итог и выполнение бюджета:
+
+```json
+{"from":"2026-11-01","to":"2026-11-30","total":1239.5,"categories":[
+  {"category":"еда","amount":450.5,"limit":500,"budget_percent":90.1},
+  {"category":"книги","amount":0,"limit":1000,"budget_percent":0},
+  {"category":"транспорт","amount":789}]}
+```
+
+- `total` — сумма всех расходов за период; категории упорядочены по названию.
+- В отчёт входят категории с расходами за период и все категории с бюджетом
+  (без расходов — `amount: 0`).
+- `limit` — лимит бюджета, `budget_percent` — какая доля лимита потрачена за период,
+  `amount / limit * 100`, округлено до сотых; у категорий без бюджета этих полей нет.
+  Бюджет в Ledger один на всю историю категории (проверка при добавлении траты учитывает
+  все расходы), а процент в отчёте считается по расходам выбранного периода.
+- Некорректная или отсутствующая дата — `400` от Gateway, `from > to` — `400`
+  от Ledger (`InvalidArgument`). Учитываются только расходы с корректной датой
+  `YYYY-MM-DD`; старые строки с пустой или произвольной датой остаются в истории
+  и в проверке бюджета.
 
 Ledger (`GetReportSummary`) получает категории за период и запускает отдельную
 горутину с `QueryRowContext` для суммы каждой категории; `sync.WaitGroup` ждёт всех,
 результаты пишутся в отдельные элементы среза и складываются как точные десятичные
 значения после `Wait()`. Ошибка отменяет остальных работников. Heartbeat с
-`time.Ticker` пишет лог каждые 400 мс и останавливается до возврата. Отчёт для
-Gateway считается без Redis.
+`time.Ticker` пишет лог каждые 400 мс и останавливается до возврата.
+
+### Кеш отчёта в Redis
+
+Ledger кеширует суммы по категориям за период в Redis по ключу
+`report:summary:<from>:<to>:g<поколение>` (JSON, TTL 30 секунд). Бюджеты к отчёту
+добавляются при каждом запросе, поэтому изменённый лимит виден сразу.
+
+Новая трата тоже видна в следующем же отчёте. После каждой записи трат (одиночной
+или пакетного импорта) Ledger увеличивает счётчик `report:summary:generation`
+(`INCR`, один раз на запрос). Отчёт читает поколение до PostgreSQL и ищет только
+ключ текущего поколения; суммы, сохранённые до записи, больше не читаются
+и истекают по TTL. Отклонённая трата (`400`, `409`) кеш не сбрасывает. Так кеш
+работает и для нескольких экземпляров Ledger с общим Redis. Если Redis не ответил
+при сбросе, трата всё равно сохраняется, в логе — `report cache invalidation … failed`,
+и отчёт может отставать не дольше TTL.
+
+```sh
+REPORT='http://localhost:8080/api/reports/summary?from=2026-11-01&to=2026-11-30'
+curl -s "$REPORT" -H "$AUTH" >/dev/null
+curl -s "$REPORT" -H "$AUTH" >/dev/null
+curl -s -X POST http://localhost:8080/api/transactions -H "$AUTH" \
+  -H 'Content-Type: application/json' -d '{"amount":30,"category":"grpc-транспорт","date":"2026-11-20"}' >/dev/null
+curl -s "$REPORT" -H "$AUTH"
+docker compose logs ledger | grep 'report cache'
+docker compose exec redis redis-cli get report:summary:generation
+docker compose exec redis redis-cli --scan --pattern 'report:summary:2026-11-01:2026-11-30:*'
+```
+
+В логе ожидаются `report cache miss key=report:summary:2026-11-01:2026-11-30:g<N>`,
+затем `report cache hit …:g<N>`, `report cache invalidated after expense: generation=<N+1>`
+и `report cache miss …:g<N+1>`: третий отчёт уже содержит `grpc-транспорт` с суммой 30.
+`redis-cli` показывает текущее поколение и ключи отчёта за период; `ttl <ключ>`
+даёт оставшееся время жизни в секундах. Сбой Redis во время работы логируется,
+отчёт считается по PostgreSQL. Без `REDIS_ADDR` (например, `make run-ledger`
+с пустым значением) Ledger пишет `Ledger report cache disabled` и работает без кеша.
+
+## Экспорт в CSV
+
+`GET /api/transactions/export.csv` (с токеном) возвращает все транзакции в порядке
+добавления: `Content-Type: text/csv; charset=utf-8`,
+`Content-Disposition: attachment; filename="transactions.csv"`.
+
+```sh
+curl -s http://localhost:8080/api/transactions/export.csv -H "$AUTH" -o transactions.csv
+```
+
+```text
+id,date,category,amount,description
+1,2026-11-06,grpc-еда,450,ланч
+2,2026-11-07,grpc-еда,30,"с запятой, в кавычках"
+```
+
+Файл формирует Ledger (`ExportTransactionsCSV`): кодировка UTF-8 без BOM,
+разделитель — запятая, поля с запятыми и кавычками экранируются по RFC 4180,
+суммы — без экспоненты. Файл открывается в Google Таблицах
+(«Файл → Импорт») и в LibreOffice; в Excel укажите кодировку UTF-8 при импорте.
+Ошибки — в обычном JSON-формате (`401`, `500`, `504`).
 
 ## Пакетный импорт транзакций
 
 `POST /api/transactions/bulk` принимает JSON-массив транзакций в формате
-одиночного POST (`description` и `date` необязательны, `id` игнорируется).
+одиночного POST (`date` обязательна, `description` — нет, `id` игнорируется).
 Gateway разбирает весь массив, проверяет, что `workers` — целое число,
 и вызывает `ImportTransactions`; диапазон 1–32 и значение по умолчанию 4
 проверяет Ledger. Ответ `200` возвращается, даже если часть элементов отклонена:
@@ -536,13 +617,13 @@ N воркеров вызывают `CreateTransaction` (валидация, п�
 и завершает вызов `DeadlineExceeded`; Gateway отвечает `504`. Элементы,
 сохранённые до отмены, остаются в БД — перед повтором проверьте `GET /api/transactions`.
 
-## Необязательный HTTP Ledger и Redis
+## Необязательный HTTP Ledger
 
 Прежний HTTP API Ledger сохранён как отдельная команда `ledger/cmd/ledger-http`
 (порт `8081`, `LEDGER_HTTP_ADDR`). Он использует фабрику `app.NewReporting`:
 строгую валидацию (обязательная дата `YYYY-MM-DD`, суммы до двух знаков и не более
-`999999999999.99`), порядок расходов `date DESC, id DESC` и кэш отчёта в Redis
-на 30 секунд. В стенд Compose он не входит; при одинаковом DSN данные общие с Gateway.
+`999999999999.99`), порядок расходов `date DESC, id DESC` и тот же кеш отчёта в Redis.
+В стенд Compose он не входит; при одинаковом DSN данные общие с Gateway.
 
 ```sh
 docker compose up -d --wait db redis
@@ -553,8 +634,9 @@ curl -i 'http://localhost:8081/api/reports/summary?from=2026-11-01&to=2026-11-30
 ```
 
 Первый запрос пишет `cache miss` и сохраняет JSON по ключу
-`report:summary:2026-11-01:2026-11-30` с TTL 30 секунд, второй — `cache hit`.
-Формат ответа: `{"from":…,"to":…,"total":…,"categories":[{"category":…,"amount":…}]}`.
+`report:summary:2026-11-01:2026-11-30:g<поколение>` с TTL 30 секунд, второй — `cache hit`.
+Новая трата через этот API сбрасывает кеш так же, как через Gateway.
+Формат ответа тот же, что у Gateway: `{"from":…,"to":…,"total":…,"categories":[…]}`.
 Ошибка Redis во время работы логируется, отчёт считается по PostgreSQL.
 Остальные маршруты и примеры — в [ledger/README.md](ledger/README.md).
 

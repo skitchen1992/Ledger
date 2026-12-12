@@ -1,18 +1,23 @@
 package app_test
 
 import (
+	"bytes"
 	"context"
 	"crypto/rand"
 	"database/sql"
 	"encoding/hex"
+	"log"
 	"os"
 	"path/filepath"
+	"strconv"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
 	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/stdlib"
+	"github.com/redis/go-redis/v9"
 	"github.com/skitchen1992/Ledger/ledger/app"
 	"github.com/skitchen1992/Ledger/ledger/service"
 )
@@ -37,9 +42,11 @@ func TestFactoryDoesNotMigrateAndClosesFailedStartup(t *testing.T) {
 	}
 }
 
-func TestGatewayFactoryNeedsOnlyPostgresAndReturnsCloseFunction(t *testing.T) {
+func TestGatewayFactoryWithoutRedisAddrNeedsOnlyPostgres(t *testing.T) {
 	f := newFactoryDatabase(t)
 	f.applyMigrations(t, 0)
+	// Without REDIS_ADDR the report cache is off: an invalid Redis setting is not read.
+	t.Setenv("REDIS_ADDR", "")
 	t.Setenv("REDIS_DB", "invalid")
 	ledgerService, closeFn, err := app.New(context.Background())
 	if err != nil {
@@ -67,6 +74,73 @@ func TestGatewayFactoryNeedsOnlyPostgresAndReturnsCloseFunction(t *testing.T) {
 		t.Fatal("service still reads PostgreSQL after closeFn")
 	}
 	f.assertNoFactoryConnections(t)
+}
+
+func TestGatewayFactoryWithRedisAddrClosesPostgresIfRedisFails(t *testing.T) {
+	f := newFactoryDatabase(t)
+	f.applyMigrations(t, 0)
+	t.Setenv("REDIS_ADDR", "localhost:6379")
+	t.Setenv("REDIS_DB", "invalid")
+	ledgerService, closeFn, err := app.New(context.Background())
+	if ledgerService != nil || closeFn != nil || err == nil || !strings.Contains(err.Error(), "REDIS_DB") {
+		t.Fatalf("factory returned service=%v, closeFn present=%t, err=%v; want only Redis configuration error", ledgerService, closeFn != nil, err)
+	}
+	f.assertNoFactoryConnections(t)
+}
+
+// appRedisDB keeps this package's cache generation apart from
+// internal/integration (Redis database 15) and from a running stand (0).
+const appRedisDB = 14
+
+// The factory wires the cache into the gRPC path: a repeated report is a hit,
+// and an expense written through the same service invalidates it at once.
+func TestGatewayFactoryWithRedisCachesReportSums(t *testing.T) {
+	redisAddr := os.Getenv("LEDGER_TEST_REDIS_ADDR")
+	if redisAddr == "" {
+		t.Skip("set LEDGER_TEST_REDIS_ADDR to run the Redis factory test")
+	}
+	f := newFactoryDatabase(t)
+	f.applyMigrations(t, 0)
+	t.Setenv("REDIS_ADDR", redisAddr)
+	t.Setenv("REDIS_DB", strconv.Itoa(appRedisDB))
+	var output lockedLog
+	previous := log.Writer()
+	log.SetOutput(&output)
+	t.Cleanup(func() { log.SetOutput(previous) })
+	ledgerService, closeFn, err := app.New(context.Background())
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(closeFn)
+	// A random far-future day keeps this test's Redis key apart from other data.
+	var random [2]byte
+	if _, err := rand.Read(random[:]); err != nil {
+		t.Fatal(err)
+	}
+	day := time.Date(3000+int(random[0])*4+int(random[1]%4), 1, 1, 0, 0, 0, 0, time.UTC).Format(time.DateOnly)
+	cleanupReportKeys(t, redisAddr, day, day)
+	if _, err := ledgerService.CreateTransaction(context.Background(), service.Transaction{Category: "factory", Amount: 2, Date: day}); err != nil {
+		t.Fatal(err)
+	}
+	for attempt := 0; attempt < 2; attempt++ {
+		report, err := ledgerService.GetReportSummary(context.Background(), day, day)
+		if err != nil || report.Total != 2 {
+			t.Fatalf("report %d = %+v, %v; want total 2", attempt, report, err)
+		}
+	}
+	if _, err := ledgerService.CreateTransaction(context.Background(), service.Transaction{Category: "factory", Amount: 3, Date: day}); err != nil {
+		t.Fatal(err)
+	}
+	if report, err := ledgerService.GetReportSummary(context.Background(), day, day); err != nil || report.Total != 5 {
+		t.Fatalf("report after an expense = %+v, %v; want total 5 without waiting for the TTL", report, err)
+	}
+	logs := output.String()
+	if !strings.Contains(logs, "Ledger connected to Redis: report cache enabled") ||
+		!strings.Contains(logs, "report cache miss key=report:summary:"+day) ||
+		!strings.Contains(logs, "report cache hit key=report:summary:"+day) ||
+		!strings.Contains(logs, "report cache invalidated after expense") {
+		t.Errorf("log = %q, want Redis connection, a miss, a hit and an invalidation", logs)
+	}
 }
 
 func TestReportingFactoryClosesPostgresIfRedisInitializationFails(t *testing.T) {
@@ -193,4 +267,47 @@ func (f *factoryDatabase) assertNoFactoryConnections(t *testing.T) {
 		case <-time.After(10 * time.Millisecond):
 		}
 	}
+}
+
+// cleanupReportKeys removes only this test's report entries, of every
+// generation, before and after the test. The generation key is shared and stays.
+func cleanupReportKeys(t *testing.T, addr, from, to string) {
+	t.Helper()
+	client := redis.NewClient(&redis.Options{Addr: addr, DB: appRedisDB})
+	remove := func() {
+		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+		defer cancel()
+		keys := client.Scan(ctx, 0, "report:summary:"+from+":"+to+":g*", 100).Iterator()
+		for keys.Next(ctx) {
+			if err := client.Del(ctx, keys.Val()).Err(); err != nil {
+				t.Errorf("remove test report key: %v", err)
+			}
+		}
+		if err := keys.Err(); err != nil {
+			t.Errorf("find test report keys: %v", err)
+		}
+	}
+	remove()
+	t.Cleanup(func() {
+		remove()
+		client.Close()
+	})
+}
+
+// lockedLog collects log output written by report workers and the heartbeat.
+type lockedLog struct {
+	mu     sync.Mutex
+	buffer bytes.Buffer
+}
+
+func (l *lockedLog) Write(p []byte) (int, error) {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	return l.buffer.Write(p)
+}
+
+func (l *lockedLog) String() string {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	return l.buffer.String()
 }

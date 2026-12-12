@@ -114,6 +114,7 @@ func TestLedgerStatusesMapToHTTP(t *testing.T) {
 		{http.MethodGet, "/api/budgets", ""},
 		{http.MethodGet, "/api/reports/summary?from=2026-11-01&to=2026-11-30", ""},
 		{http.MethodPost, "/api/transactions/bulk", `[{"amount":1,"category":"еда"}]`},
+		{http.MethodGet, "/api/transactions/export.csv", ""},
 	}
 	for _, tc := range []struct {
 		name    string

@@ -3,7 +3,9 @@ package service
 
 import (
 	"context"
+	"encoding/csv"
 	"fmt"
+	"io"
 	"math/big"
 	"sort"
 	"strconv"
@@ -26,6 +28,8 @@ type Service interface {
 	CreateTransaction(context.Context, Transaction) (Transaction, error)
 	ImportTransactions(context.Context, []Transaction, int) (ImportSummary, error)
 	ListTransactions(context.Context) ([]Transaction, error)
+	// ExportTransactionsCSV writes the ListTransactions history as CSV to w.
+	ExportTransactionsCSV(context.Context, io.Writer) error
 }
 
 type ReportingService interface {
@@ -42,7 +46,8 @@ type Ledger struct {
 	strict   bool
 }
 
-// New preserves Gateway's original validation and insertion-order history.
+// New validates for Gateway: a required YYYY-MM-DD date and any positive finite
+// amount without rounding; history keeps insertion order.
 func New(budgets domain.BudgetRepository, expenses domain.ExpenseRepository, work domain.UnitOfWork) *Ledger {
 	return &Ledger{budgets: budgets, expenses: expenses, work: work}
 }
@@ -92,9 +97,9 @@ func (s *Ledger) CreateTransaction(ctx context.Context, expense Transaction) (Tr
 		if err := validateMoney(expense.Amount); err != nil {
 			return Transaction{}, err
 		}
-		if _, err := parseDate(expense.Date); err != nil {
-			return Transaction{}, err
-		}
+	}
+	if _, err := parseDate(expense.Date); err != nil {
+		return Transaction{}, err
 	}
 	ctx, cancel := context.WithTimeout(ctx, queryTimeout)
 	defer cancel()
@@ -138,6 +143,34 @@ func (s *Ledger) ListTransactions(ctx context.Context) ([]Transaction, error) {
 		})
 	}
 	return expenses, nil
+}
+
+// csvHeader is the first row of the transactions export.
+var csvHeader = []string{"id", "date", "category", "amount", "description"}
+
+// ExportTransactionsCSV writes every transaction in ListTransactions order.
+// Amounts use the shortest decimal form without exponent, so 1e12 is written
+// as 1000000000000. The caller owns w.
+func (s *Ledger) ExportTransactionsCSV(ctx context.Context, w io.Writer) error {
+	transactions, err := s.ListTransactions(ctx)
+	if err != nil {
+		return err
+	}
+	writer := csv.NewWriter(w)
+	if err := writer.Write(csvHeader); err != nil {
+		return fmt.Errorf("write CSV header: %w", err)
+	}
+	for _, tx := range transactions {
+		row := []string{strconv.Itoa(tx.ID), tx.Date, tx.Category, strconv.FormatFloat(tx.Amount, 'f', -1, 64), tx.Description}
+		if err := writer.Write(row); err != nil {
+			return fmt.Errorf("write CSV row of transaction %d: %w", tx.ID, err)
+		}
+	}
+	writer.Flush()
+	if err := writer.Error(); err != nil {
+		return fmt.Errorf("write CSV: %w", err)
+	}
+	return nil
 }
 
 func decimalAmount(value float64) *big.Rat {

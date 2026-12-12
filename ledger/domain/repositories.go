@@ -26,9 +26,14 @@ type UnitOfWork interface {
 	WithinCategory(context.Context, string, func(BudgetRepository, ExpenseRepository) error) error
 }
 
+// CategoryTotal is one report row. Limit and BudgetPercent are set only for a
+// category with a budget: BudgetPercent is Amount / Limit * 100 for the period,
+// rounded to hundredths.
 type CategoryTotal struct {
-	Category string  `json:"category"`
-	Amount   float64 `json:"amount"`
+	Category      string   `json:"category"`
+	Amount        float64  `json:"amount"`
+	Limit         *float64 `json:"limit,omitempty"`
+	BudgetPercent *float64 `json:"budget_percent,omitempty"`
 }
 
 type ReportSummary struct {
@@ -42,11 +47,20 @@ type ReportRepository interface {
 	ListReportCategories(context.Context, string, string) ([]string, error)
 	// SumReportCategory returns an exact total for one category, including zero.
 	SumReportCategory(context.Context, string, string, string) (*big.Rat, error)
+	// ListBudgets returns every category budget; the report adds their usage.
+	ListBudgets(context.Context) ([]Budget, error)
 }
 
 var ErrCacheMiss = errors.New("report cache miss")
 
+// ReportCache keeps report sums for a short TTL. Keys include the cache
+// generation: after a write of expenses the service moves it forward, so sums
+// saved under an older generation are no longer read and expire by their TTL.
 type ReportCache interface {
+	// Generation returns the current generation, 0 before the first write.
+	Generation(context.Context) (int64, error)
+	// NextGeneration moves the generation forward and returns the new one.
+	NextGeneration(context.Context) (int64, error)
 	Get(context.Context, string) ([]byte, error)
 	Set(context.Context, string, []byte, time.Duration) error
 }

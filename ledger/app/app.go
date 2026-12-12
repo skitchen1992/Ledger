@@ -6,6 +6,7 @@ import (
 	"database/sql"
 	"fmt"
 	"log"
+	"os"
 	"time"
 
 	"github.com/skitchen1992/Ledger/ledger/internal/cache"
@@ -15,8 +16,10 @@ import (
 )
 
 // New reads the database environment and returns the service used by Gateway.
-// The caller must call closeFn after a successful initialization. Migrations must
-// be applied separately before startup; the factory only checks the schema.
+// With REDIS_ADDR set it also connects to Redis and caches report sums; without
+// it the report cache is off. The caller must call closeFn after a successful
+// initialization. Migrations must be applied separately before startup; the
+// factory only checks the schema.
 func New(ctx context.Context) (service.ReportingService, func(), error) {
 	pool, err := openDatabase(ctx)
 	if err != nil {
@@ -24,7 +27,21 @@ func New(ctx context.Context) (service.ReportingService, func(), error) {
 	}
 	repository := pg.New(pool)
 	base := service.New(repository, repository, repository)
-	return service.NewReporting(base, repository, nil), func() { pool.Close() }, nil
+	if os.Getenv("REDIS_ADDR") == "" {
+		log.Print("Ledger report cache disabled: REDIS_ADDR is not set")
+		return service.NewReporting(base, repository, nil), func() { pool.Close() }, nil
+	}
+	redisClient, err := cache.Open(ctx)
+	if err != nil {
+		pool.Close()
+		return nil, nil, err
+	}
+	log.Print("Ledger connected to Redis: report cache enabled")
+	closeFn := func() {
+		redisClient.Close()
+		pool.Close()
+	}
+	return service.NewReporting(base, repository, cache.NewReportCache(redisClient)), closeFn, nil
 }
 
 // NewReporting adds the Redis report cache and the standalone Ledger service's

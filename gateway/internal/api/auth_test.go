@@ -24,6 +24,7 @@ var protectedEndpoints = []struct{ method, path, body string }{
 	{http.MethodPost, "/api/budgets", `{"category":"еда","limit":10}`},
 	{http.MethodPost, "/api/transactions/bulk", `[{"amount":1,"category":"еда"}]`},
 	{http.MethodGet, "/api/reports/summary?from=2026-11-01&to=2026-11-30", ""},
+	{http.MethodGet, "/api/transactions/export.csv", ""},
 	// Unknown application paths do not reveal whether they exist.
 	{http.MethodGet, "/api/unknown", ""},
 }

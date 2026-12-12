@@ -20,6 +20,9 @@ func TestGatewayCompatibilityPersistsWithoutRoundingOrDateChanges(t *testing.T) 
 	repo := pg.New(f.db)
 	s := service.New(repo, repo, repo)
 	ctx := context.Background()
+	// The first three rows have dates the service rejects now; such rows were
+	// saved before dates were validated and must still be read unchanged.
+	const legacyRows = 3
 	inputs := []domain.Transaction{
 		{Category: "food", Amount: 0.001, Date: ""},
 		{Category: "tiny", Amount: math.SmallestNonzeroFloat64, Date: "arbitrary date"},
@@ -34,7 +37,16 @@ func TestGatewayCompatibilityPersistsWithoutRoundingOrDateChanges(t *testing.T) 
 		t.Fatal(err)
 	}
 	for i, input := range inputs {
-		saved, err := s.CreateTransaction(ctx, input)
+		var saved domain.Transaction
+		var err error
+		if i < legacyRows {
+			if _, err := s.CreateTransaction(ctx, input); !errors.Is(err, service.ErrInvalidInput) {
+				t.Fatalf("service accepted date %q: %v", input.Date, err)
+			}
+			saved, err = repo.InsertTransaction(ctx, input)
+		} else {
+			saved, err = s.CreateTransaction(ctx, input)
+		}
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -43,10 +55,10 @@ func TestGatewayCompatibilityPersistsWithoutRoundingOrDateChanges(t *testing.T) 
 			t.Fatalf("saved = %#v, want %#v", saved, inputs[i])
 		}
 	}
-	if _, err := s.CreateTransaction(ctx, domain.Transaction{Category: "food", Amount: 0.001}); !errors.Is(err, service.ErrBudgetExceeded) {
-		t.Fatalf("undated spending must count toward exact cumulative limit: %v", err)
+	if _, err := s.CreateTransaction(ctx, domain.Transaction{Category: "food", Amount: 0.001, Date: "2026-01-03"}); !errors.Is(err, service.ErrBudgetExceeded) {
+		t.Fatalf("undated legacy spending must count toward exact cumulative limit: %v", err)
 	}
-	if _, err := s.CreateTransaction(ctx, domain.Transaction{Category: "large", Amount: math.SmallestNonzeroFloat64}); !errors.Is(err, service.ErrBudgetExceeded) {
+	if _, err := s.CreateTransaction(ctx, domain.Transaction{Category: "large", Amount: math.SmallestNonzeroFloat64, Date: "2026-01-03"}); !errors.Is(err, service.ErrBudgetExceeded) {
 		t.Fatalf("even a tiny amount exceeds an exhausted large budget: %v", err)
 	}
 	restarted := pg.New(f.connect(t))
@@ -56,8 +68,12 @@ func TestGatewayCompatibilityPersistsWithoutRoundingOrDateChanges(t *testing.T) 
 	}
 	reports := service.NewReporting(s, repo, nil)
 	report, err := reports.GetReportSummary(ctx, "2026-01-01", "2026-12-31")
+	foodLimit, foodPercent, largeLimit, zero := 0.006, 83.33, math.MaxFloat64, 0.0
 	want := domain.ReportSummary{From: "2026-01-01", To: "2026-12-31", Total: 0.005,
-		Categories: []domain.CategoryTotal{{Category: "food", Amount: 0.005}}}
+		Categories: []domain.CategoryTotal{
+			{Category: "food", Amount: 0.005, Limit: &foodLimit, BudgetPercent: &foodPercent},
+			{Category: "large", Amount: 0, Limit: &largeLimit, BudgetPercent: &zero},
+		}}
 	if err != nil || !reflect.DeepEqual(report, want) {
 		t.Fatalf("report must skip missing/arbitrary/impossible dates: got=%#v, err=%v", report, err)
 	}
@@ -160,7 +176,9 @@ func TestCompatibilityRollbackRefusesLossAndKeepsData(t *testing.T) {
 			if err := s.SetBudget(ctx, domain.Budget{Category: "food", Limit: tc.limit}); err != nil {
 				t.Fatal(err)
 			}
-			saved, err := s.CreateTransaction(ctx, domain.Transaction{Category: "food", Amount: tc.amount, Date: tc.date})
+			// Stored directly: undated and invalid dates exist only in rows saved
+			// before the service started to validate dates.
+			saved, err := repo.InsertTransaction(ctx, domain.Transaction{Category: "food", Amount: tc.amount, Date: tc.date})
 			if err != nil {
 				t.Fatal(err)
 			}
@@ -204,7 +222,7 @@ func TestGatewayPreservesNULAndBackslashStrings(t *testing.T) {
 		if err := s.SetBudget(ctx, domain.Budget{Category: category, Limit: 1}); err != nil {
 			t.Fatal(err)
 		}
-		input := domain.Transaction{Category: category, Amount: 1, Description: "nul\x00 and \\0 and \\\\0", Date: "date\x00\\0"}
+		input := domain.Transaction{Category: category, Amount: 0.5, Description: "nul\x00 and \\0 and \\\\0", Date: "2026-11-01"}
 		saved, err := s.CreateTransaction(ctx, input)
 		if err != nil {
 			t.Fatalf("compatible strings rejected: %v", err)
@@ -214,7 +232,14 @@ func TestGatewayPreservesNULAndBackslashStrings(t *testing.T) {
 			t.Fatalf("created string fields changed: %#v", saved)
 		}
 		want = append(want, saved)
-		if _, err := s.CreateTransaction(ctx, domain.Transaction{Category: category, Amount: 1}); !errors.Is(err, service.ErrBudgetExceeded) {
+		// A date with NUL and backslashes can only come from a legacy row.
+		legacy := domain.Transaction{Category: category, Amount: 0.5, Date: "date\x00\\0"}
+		saved, err = repo.InsertTransaction(ctx, legacy)
+		if err != nil {
+			t.Fatalf("legacy date with NUL rejected by storage: %v", err)
+		}
+		want = append(want, saved)
+		if _, err := s.CreateTransaction(ctx, domain.Transaction{Category: category, Amount: 1, Date: "2026-11-01"}); !errors.Is(err, service.ErrBudgetExceeded) {
 			t.Fatalf("encoded category lost its budget: %v", err)
 		}
 	}
@@ -323,7 +348,7 @@ func TestIndependentServiceBudgetUpdateWaitsForCategoryTransaction(t *testing.T)
 	if err := <-updateDone; err != nil {
 		t.Fatal(err)
 	}
-	if _, err := s.CreateTransaction(ctx, domain.Transaction{Category: "food", Amount: 1}); !errors.Is(err, service.ErrBudgetExceeded) {
+	if _, err := s.CreateTransaction(ctx, domain.Transaction{Category: "food", Amount: 1, Date: "2026-11-01"}); !errors.Is(err, service.ErrBudgetExceeded) {
 		t.Fatalf("new limit must include the committed expense: %v", err)
 	}
 	rows, err := s.ListTransactions(ctx)

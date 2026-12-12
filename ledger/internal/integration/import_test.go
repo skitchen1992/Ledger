@@ -21,13 +21,13 @@ func TestSQLBulkImportRespectsBudgetAndCategoryIsolation(t *testing.T) {
 	}
 	input := make([]service.Transaction, 0, 45)
 	for i := 0; i < 30; i++ {
-		input = append(input, service.Transaction{Category: "food", Amount: 1})
+		input = append(input, service.Transaction{Category: "food", Amount: 1, Date: "2026-11-01"})
 	}
 	for i := 0; i < 10; i++ {
-		input = append(input, service.Transaction{Category: "travel", Amount: 2, Date: "any text"})
+		input = append(input, service.Transaction{Category: "travel", Amount: 2, Date: "2026-11-02"})
 	}
 	for i := 0; i < 5; i++ {
-		input = append(input, service.Transaction{Category: "food", Amount: -1})
+		input = append(input, service.Transaction{Category: "food", Amount: -1, Date: "2026-11-01"})
 	}
 	summary, err := s.ImportTransactions(ctx, input, 8)
 	if err != nil {
@@ -82,10 +82,10 @@ func TestSQLBulkImportDeadlineKeepsCommittedRowsAndReleasesConnections(t *testin
 		t.Fatal(err)
 	}
 	input := []service.Transaction{
-		{Category: "fast", Amount: 1},
-		{Category: "fast", Amount: 0},
-		{Category: "slow", Amount: 1},
-		{Category: "fast", Amount: 2},
+		{Category: "fast", Amount: 1, Date: "2026-11-01"},
+		{Category: "fast", Amount: 0, Date: "2026-11-01"},
+		{Category: "slow", Amount: 1, Date: "2026-11-01"},
+		{Category: "fast", Amount: 2, Date: "2026-11-01"},
 	}
 	ctx, cancel := context.WithTimeout(context.Background(), 300*time.Millisecond)
 	defer cancel()

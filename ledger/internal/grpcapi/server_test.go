@@ -84,7 +84,7 @@ func TestInvalidInputReturnsInvalidArgumentWithoutChanges(t *testing.T) {
 	type call func(context.Context, ledgerv1.LedgerServiceClient) error
 	addTransaction := func(amount float64, category string) call {
 		return func(ctx context.Context, client ledgerv1.LedgerServiceClient) error {
-			_, err := client.AddTransaction(ctx, &ledgerv1.CreateTransactionRequest{Amount: amount, Category: category})
+			_, err := client.AddTransaction(ctx, &ledgerv1.CreateTransactionRequest{Amount: amount, Category: category, Date: "2026-11-01"})
 			return err
 		}
 	}
@@ -103,7 +103,7 @@ func TestInvalidInputReturnsInvalidArgumentWithoutChanges(t *testing.T) {
 	importWith := func(workers int64) call {
 		return func(ctx context.Context, client ledgerv1.LedgerServiceClient) error {
 			_, err := client.ImportTransactions(ctx, &ledgerv1.ImportTransactionsRequest{
-				Transactions: []*ledgerv1.CreateTransactionRequest{{Amount: 1, Category: "еда"}},
+				Transactions: []*ledgerv1.CreateTransactionRequest{{Amount: 1, Category: "еда", Date: "2026-11-01"}},
 				Workers:      proto.Int64(workers),
 			})
 			return err
@@ -142,8 +142,8 @@ func TestInvalidInputReturnsInvalidArgumentWithoutChanges(t *testing.T) {
 			seedBudgetAndTransaction(t, ledger)
 			assertStatus(t, tc.call(context.Background(), ledger.client), codes.InvalidArgument, tc.message)
 			assertBudgets(t, ledger, []*ledgerv1.Budget{{Category: "еда", Limit: 10}})
-			assertTransactions(t, ledger, []*ledgerv1.Transaction{{Id: 1, Amount: 4, Category: "еда"}})
-			assertAdded(t, ledger, &ledgerv1.Transaction{Id: 2, Amount: 6, Category: "еда"})
+			assertTransactions(t, ledger, []*ledgerv1.Transaction{{Id: 1, Amount: 4, Category: "еда", Date: "2026-11-01"}})
+			assertAdded(t, ledger, &ledgerv1.Transaction{Id: 2, Amount: 6, Category: "еда", Date: "2026-11-01"})
 		})
 	}
 }
@@ -151,7 +151,7 @@ func TestInvalidInputReturnsInvalidArgumentWithoutChanges(t *testing.T) {
 func TestBudgetUpdatesKeepHistoryAndUseCumulativeSpending(t *testing.T) {
 	ledger := startLedger(t, newMemoryRepository())
 	ctx := context.Background()
-	assertAdded(t, ledger, &ledgerv1.Transaction{Id: 1, Amount: 60, Category: "еда"})
+	assertAdded(t, ledger, &ledgerv1.Transaction{Id: 1, Amount: 60, Category: "еда", Date: "2026-11-01"})
 	nextID := int64(2)
 	for _, tc := range []struct {
 		limit, amount float64
@@ -166,20 +166,20 @@ func TestBudgetUpdatesKeepHistoryAndUseCumulativeSpending(t *testing.T) {
 			t.Fatal(err)
 		}
 		if tc.exceeded {
-			_, err := ledger.client.AddTransaction(ctx, &ledgerv1.CreateTransactionRequest{Amount: tc.amount, Category: "еда"})
+			_, err := ledger.client.AddTransaction(ctx, &ledgerv1.CreateTransactionRequest{Amount: tc.amount, Category: "еда", Date: "2026-11-01"})
 			assertStatus(t, err, codes.FailedPrecondition, "budget exceeded")
 			continue
 		}
-		assertAdded(t, ledger, &ledgerv1.Transaction{Id: nextID, Amount: tc.amount, Category: "еда"})
+		assertAdded(t, ledger, &ledgerv1.Transaction{Id: nextID, Amount: tc.amount, Category: "еда", Date: "2026-11-01"})
 		nextID++
 	}
 	// Categories are independent; a category without a budget is unlimited.
 	if _, err := ledger.client.SetBudget(ctx, &ledgerv1.CreateBudgetRequest{Category: "транспорт", Limit: 20}); err != nil {
 		t.Fatal(err)
 	}
-	assertAdded(t, ledger, &ledgerv1.Transaction{Id: 5, Amount: 20, Category: "транспорт"})
-	assertAdded(t, ledger, &ledgerv1.Transaction{Id: 6, Amount: 10000, Category: "книги"})
-	_, err := ledger.client.AddTransaction(ctx, &ledgerv1.CreateTransactionRequest{Amount: 1, Category: "еда"})
+	assertAdded(t, ledger, &ledgerv1.Transaction{Id: 5, Amount: 20, Category: "транспорт", Date: "2026-11-01"})
+	assertAdded(t, ledger, &ledgerv1.Transaction{Id: 6, Amount: 10000, Category: "книги", Date: "2026-11-01"})
+	_, err := ledger.client.AddTransaction(ctx, &ledgerv1.CreateTransactionRequest{Amount: 1, Category: "еда", Date: "2026-11-01"})
 	assertStatus(t, err, codes.FailedPrecondition, "budget exceeded")
 	assertBudgets(t, ledger, []*ledgerv1.Budget{{Category: "еда", Limit: 200}, {Category: "транспорт", Limit: 20}})
 	if got := len(listTransactions(t, ledger)); got != 6 {
@@ -187,23 +187,28 @@ func TestBudgetUpdatesKeepHistoryAndUseCumulativeSpending(t *testing.T) {
 	}
 }
 
-func TestExactLimitsOptionalDatesAndArbitraryPrecision(t *testing.T) {
+func TestExactLimitsRequiredDatesAndArbitraryPrecision(t *testing.T) {
 	ledger := startLedger(t, newMemoryRepository())
 	ctx := context.Background()
 	if _, err := ledger.client.SetBudget(ctx, &ledgerv1.CreateBudgetRequest{Category: "еда", Limit: 0.3}); err != nil {
 		t.Fatal(err)
 	}
 	want := []*ledgerv1.Transaction{
-		{Id: 1, Amount: 0.1, Category: "еда"},
-		{Id: 2, Amount: 0.2, Category: "еда", Date: "произвольная дата"},
-		{Id: 3, Amount: 0.00001, Category: "книги", Description: "без даты"},
+		{Id: 1, Amount: 0.1, Category: "еда", Date: "2026-11-01"},
+		{Id: 2, Amount: 0.2, Category: "еда", Date: "2026-11-02"},
+		{Id: 3, Amount: 0.00001, Category: "книги", Description: "малая сумма", Date: "2026-11-01"},
 		{Id: 4, Amount: 1000000000000, Category: "книги", Date: "2020-01-01"},
 	}
 	for _, tx := range want {
 		assertAdded(t, ledger, tx)
 	}
-	_, err := ledger.client.AddTransaction(ctx, &ledgerv1.CreateTransactionRequest{Amount: 0.0000001, Category: "еда"})
+	_, err := ledger.client.AddTransaction(ctx, &ledgerv1.CreateTransactionRequest{Amount: 0.0000001, Category: "еда", Date: "2026-11-01"})
 	assertStatus(t, err, codes.FailedPrecondition, "budget exceeded")
+	// The date is required and must be a real day written as YYYY-MM-DD.
+	for _, date := range []string{"", " ", "произвольная дата", "2026-02-30", "01.11.2026", "2026-1-5", "0000-01-01"} {
+		_, err := ledger.client.AddTransaction(ctx, &ledgerv1.CreateTransactionRequest{Amount: 0.1, Category: "книги", Date: date})
+		assertStatus(t, err, codes.InvalidArgument, "invalid input: date must be a valid YYYY-MM-DD")
+	}
 	assertTransactions(t, ledger, want)
 }
 
@@ -226,7 +231,7 @@ func TestRepositoryFailuresReturnInternalAndHideCause(t *testing.T) {
 			return err
 		}},
 		{method: "AddTransaction", call: func(ctx context.Context, client ledgerv1.LedgerServiceClient) error {
-			_, err := client.AddTransaction(ctx, &ledgerv1.CreateTransactionRequest{Amount: 1, Category: "еда"})
+			_, err := client.AddTransaction(ctx, &ledgerv1.CreateTransactionRequest{Amount: 1, Category: "еда", Date: "2026-11-01"})
 			return err
 		}},
 		{method: "GetReportSummary", call: func(ctx context.Context, client ledgerv1.LedgerServiceClient) error {
@@ -246,22 +251,31 @@ func TestRepositoryFailuresReturnInternalAndHideCause(t *testing.T) {
 			}
 			repository.state.err = nil
 			assertBudgets(t, ledger, []*ledgerv1.Budget{{Category: "еда", Limit: 10}})
-			assertTransactions(t, ledger, []*ledgerv1.Transaction{{Id: 1, Amount: 4, Category: "еда"}})
+			assertTransactions(t, ledger, []*ledgerv1.Transaction{{Id: 1, Amount: 4, Category: "еда", Date: "2026-11-01"}})
 		})
 	}
 }
 
-func TestReportSummaryIncludesBothBoundariesAndOnlyCanonicalDates(t *testing.T) {
-	ledger := startLedger(t, newMemoryRepository())
+func TestReportSummaryIncludesBothBoundariesOnlyCanonicalDatesAndBudgets(t *testing.T) {
+	repository := newMemoryRepository()
+	// Rows saved before dates were validated stay in history but not in reports.
+	repository.state.transactions = []domain.Transaction{
+		{ID: 1, Amount: 1000, Category: "книги", Date: "ноябрь"},
+		{ID: 2, Amount: 1000, Category: "книги"},
+	}
+	ledger := startLedger(t, repository)
 	ctx := context.Background()
+	for _, budget := range []*ledgerv1.CreateBudgetRequest{{Category: "еда", Limit: 200}, {Category: "книги", Limit: 3000}} {
+		if _, err := ledger.client.SetBudget(ctx, budget); err != nil {
+			t.Fatal(err)
+		}
+	}
 	for _, tx := range []*ledgerv1.CreateTransactionRequest{
 		{Amount: 100, Category: "еда", Date: "2026-11-01"},
 		{Amount: 0.5, Category: "еда", Date: "2026-11-30"},
 		{Amount: 7, Category: "транспорт", Date: "2026-11-15"},
-		{Amount: 1000, Category: "еда", Date: "2026-10-31"},
-		{Amount: 1000, Category: "еда", Date: "2026-12-01"},
-		{Amount: 1000, Category: "книги", Date: "ноябрь"},
-		{Amount: 1000, Category: "книги"},
+		{Amount: 50, Category: "еда", Date: "2026-10-31"},
+		{Amount: 49, Category: "еда", Date: "2026-12-01"},
 	} {
 		if _, err := ledger.client.AddTransaction(ctx, tx); err != nil {
 			t.Fatal(err)
@@ -271,12 +285,49 @@ func TestReportSummaryIncludesBothBoundariesAndOnlyCanonicalDates(t *testing.T) 
 	if err != nil {
 		t.Fatal(err)
 	}
-	if got, want := report.GetTotals(), map[string]float64{"еда": 100.5, "транспорт": 7}; !equalTotals(got, want) {
-		t.Errorf("totals = %v, want %v", got, want)
+	// The budget share covers expenses of the period only: 100.5 of 200 is 50.25%.
+	want := &ledgerv1.ReportSummaryResponse{From: "2026-11-01", To: "2026-11-30", Total: 107.5, Categories: []*ledgerv1.CategoryReport{
+		{Category: "еда", Amount: 100.5, Limit: proto.Float64(200), BudgetPercent: proto.Float64(50.25)},
+		{Category: "книги", Amount: 0, Limit: proto.Float64(3000), BudgetPercent: proto.Float64(0)},
+		{Category: "транспорт", Amount: 7},
+	}}
+	if !proto.Equal(report, want) {
+		t.Errorf("report = %v, want %v", report, want)
 	}
 	report, err = ledger.client.GetReportSummary(ctx, &ledgerv1.ReportSummaryRequest{From: "2027-01-01", To: "2027-01-31"})
-	if err != nil || len(report.GetTotals()) != 0 {
-		t.Errorf("empty interval = %v, %v; want no totals", report.GetTotals(), err)
+	want = &ledgerv1.ReportSummaryResponse{From: "2027-01-01", To: "2027-01-31", Categories: []*ledgerv1.CategoryReport{
+		{Category: "еда", Limit: proto.Float64(200), BudgetPercent: proto.Float64(0)},
+		{Category: "книги", Limit: proto.Float64(3000), BudgetPercent: proto.Float64(0)},
+	}}
+	if err != nil || !proto.Equal(report, want) {
+		t.Errorf("empty interval = %v, %v; want only budgets with zero amounts", report, err)
+	}
+}
+
+func TestExportTransactionsCSVKeepsHistoryOrderAndQuotes(t *testing.T) {
+	ledger := startLedger(t, newMemoryRepository())
+	ctx := context.Background()
+	for _, tx := range []*ledgerv1.CreateTransactionRequest{
+		{Amount: 1000000000000, Category: "книги", Description: "собрание, том 1", Date: "2026-11-02"},
+		{Amount: 0.1, Category: "еда", Description: `ланч "у дома"`, Date: "2026-11-01"},
+	} {
+		if _, err := ledger.client.AddTransaction(ctx, tx); err != nil {
+			t.Fatal(err)
+		}
+	}
+	file, err := ledger.client.ExportTransactionsCSV(ctx, &emptypb.Empty{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	want := "id,date,category,amount,description\n" +
+		"1,2026-11-02,книги,1000000000000,\"собрание, том 1\"\n" +
+		"2,2026-11-01,еда,0.1,\"ланч \"\"у дома\"\"\"\n"
+	if got := string(file.GetContent()); got != want {
+		t.Errorf("CSV = %q, want %q", got, want)
+	}
+	empty, err := startLedger(t, newMemoryRepository()).client.ExportTransactionsCSV(ctx, &emptypb.Empty{})
+	if err != nil || string(empty.GetContent()) != "id,date,category,amount,description\n" {
+		t.Errorf("empty export = %q, %v; want only the header", empty.GetContent(), err)
 	}
 }
 
@@ -291,28 +342,30 @@ func TestImportTransactionsReturnsPerElementStatuses(t *testing.T) {
 		Workers: proto.Int64(1),
 		Transactions: []*ledgerv1.CreateTransactionRequest{
 			{Amount: 4, Category: "еда", Description: "ланч", Date: "2026-11-01"},
-			{Amount: 0, Category: "еда"},
-			{Amount: 5, Category: " "},
-			{Amount: 7, Category: "еда"},
-			{Amount: 6, Category: "еда", Date: "любая дата"},
-			{Amount: 0.00001, Category: "книги"},
+			{Amount: 0, Category: "еда", Date: "2026-11-01"},
+			{Amount: 5, Category: " ", Date: "2026-11-01"},
+			{Amount: 7, Category: "еда", Date: "2026-11-01"},
+			{Amount: 6, Category: "еда", Date: "2026-11-02"},
+			{Amount: 0.00001, Category: "книги", Date: "2026-11-01"},
+			{Amount: 1, Category: "книги", Date: "любая дата"},
 		},
 	})
 	if err != nil {
 		t.Fatal(err)
 	}
-	want := &ledgerv1.ImportTransactionsResponse{Accepted: 3, Rejected: 3, Errors: []*ledgerv1.ImportError{
+	want := &ledgerv1.ImportTransactionsResponse{Accepted: 3, Rejected: 4, Errors: []*ledgerv1.ImportError{
 		{Index: 1, Code: uint32(codes.InvalidArgument), Message: "transaction amount must be a positive finite number"},
 		{Index: 2, Code: uint32(codes.InvalidArgument), Message: "transaction category must not be empty"},
 		{Index: 3, Code: uint32(codes.FailedPrecondition), Message: "budget exceeded"},
+		{Index: 6, Code: uint32(codes.InvalidArgument), Message: "invalid input: date must be a valid YYYY-MM-DD"},
 	}}
 	if !proto.Equal(response, want) {
 		t.Fatalf("summary = %v, want %v", response, want)
 	}
 	assertTransactions(t, ledger, []*ledgerv1.Transaction{
 		{Id: 1, Amount: 4, Category: "еда", Description: "ланч", Date: "2026-11-01"},
-		{Id: 2, Amount: 6, Category: "еда", Date: "любая дата"},
-		{Id: 3, Amount: 0.00001, Category: "книги"},
+		{Id: 2, Amount: 6, Category: "еда", Date: "2026-11-02"},
+		{Id: 3, Amount: 0.00001, Category: "книги", Date: "2026-11-01"},
 	})
 }
 
@@ -328,7 +381,7 @@ func TestImportTransactionsWithDefaultWorkersKeepsBudgetUnderConcurrency(t *test
 		if i%3 == 0 {
 			category = "транспорт"
 		}
-		request.Transactions = append(request.Transactions, &ledgerv1.CreateTransactionRequest{Amount: 1, Category: category})
+		request.Transactions = append(request.Transactions, &ledgerv1.CreateTransactionRequest{Amount: 1, Category: category, Date: "2026-11-01"})
 	}
 	response, err := ledger.client.ImportTransactions(ctx, request)
 	if err != nil {
@@ -367,7 +420,7 @@ func TestImportTransactionsHidesRepositoryFailuresPerElement(t *testing.T) {
 	ledger := startLedger(t, repository)
 	response, err := ledger.client.ImportTransactions(context.Background(), &ledgerv1.ImportTransactionsRequest{
 		Workers:      proto.Int64(2),
-		Transactions: []*ledgerv1.CreateTransactionRequest{{Amount: 1, Category: "еда"}, {Amount: 0, Category: "еда"}},
+		Transactions: []*ledgerv1.CreateTransactionRequest{{Amount: 1, Category: "еда", Date: "2026-11-01"}, {Amount: 0, Category: "еда", Date: "2026-11-01"}},
 	})
 	if err != nil {
 		t.Fatal(err)
@@ -412,7 +465,7 @@ func TestImportDeadlineReachesLedgerAndKeepsProcessedElements(t *testing.T) {
 	_, err := ledger.client.ImportTransactions(ctx, &ledgerv1.ImportTransactionsRequest{
 		Workers: proto.Int64(1),
 		Transactions: []*ledgerv1.CreateTransactionRequest{
-			{Amount: 1, Category: "еда"}, {Amount: 0, Category: "еда"}, {Amount: 1, Category: "slow"}, {Amount: 2, Category: "еда"},
+			{Amount: 1, Category: "еда", Date: "2026-11-01"}, {Amount: 0, Category: "еда", Date: "2026-11-01"}, {Amount: 1, Category: "slow", Date: "2026-11-01"}, {Amount: 2, Category: "еда", Date: "2026-11-01"},
 		},
 	})
 	assertStatus(t, err, codes.DeadlineExceeded, "")
@@ -428,7 +481,7 @@ func TestImportDeadlineReachesLedgerAndKeepsProcessedElements(t *testing.T) {
 		t.Errorf("log = %q, want the partial summary", got)
 	}
 	history, err := repository.memoryRepository.ListTransactions(context.Background())
-	if err != nil || len(history) != 1 || history[0] != (domain.Transaction{ID: 1, Amount: 1, Category: "еда"}) {
+	if err != nil || len(history) != 1 || history[0] != (domain.Transaction{ID: 1, Amount: 1, Category: "еда", Date: "2026-11-01"}) {
 		t.Fatalf("history after deadline = %+v, %v; want only the element saved before it", history, err)
 	}
 }
@@ -449,7 +502,7 @@ func TestConcurrentTransactionsKeepBudgetAndUniqueIDs(t *testing.T) {
 		workers.Add(1)
 		go func() {
 			defer workers.Done()
-			tx, err := ledger.client.AddTransaction(ctx, &ledgerv1.CreateTransactionRequest{Amount: 1, Category: "еда"})
+			tx, err := ledger.client.AddTransaction(ctx, &ledgerv1.CreateTransactionRequest{Amount: 1, Category: "еда", Date: "2026-11-01"})
 			mu.Lock()
 			defer mu.Unlock()
 			switch status.Code(err) {
@@ -535,7 +588,7 @@ func seedBudgetAndTransaction(t *testing.T, ledger testLedger) {
 	if _, err := ledger.client.SetBudget(context.Background(), &ledgerv1.CreateBudgetRequest{Category: "еда", Limit: 10}); err != nil {
 		t.Fatal(err)
 	}
-	assertAdded(t, ledger, &ledgerv1.Transaction{Id: 1, Amount: 4, Category: "еда"})
+	assertAdded(t, ledger, &ledgerv1.Transaction{Id: 1, Amount: 4, Category: "еда", Date: "2026-11-01"})
 }
 
 // assertAdded creates want without its ID and checks the saved transaction.
@@ -583,18 +636,6 @@ func equalMessages[T proto.Message](got, want []T) bool {
 	}
 	for i := range got {
 		if !proto.Equal(got[i], want[i]) {
-			return false
-		}
-	}
-	return true
-}
-
-func equalTotals(got, want map[string]float64) bool {
-	if len(got) != len(want) {
-		return false
-	}
-	for category, amount := range want {
-		if value, ok := got[category]; !ok || value != amount {
 			return false
 		}
 	}

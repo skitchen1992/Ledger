@@ -8,6 +8,7 @@ import (
 	"encoding/hex"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"math"
 	"os"
 	"path/filepath"
@@ -321,29 +322,68 @@ func TestSQLReportInclusiveRangeAndInvalidInput(t *testing.T) {
 	}
 }
 
-func TestRedisReportCacheTTLHitRefreshAndFallback(t *testing.T) {
+// integrationRedisDB keeps this package's cache generation apart from the app
+// tests (Redis database 14) and from a running stand (database 0): every
+// report in one Redis database shares the generation, so a write in another
+// package would turn this package's expected cache hits into misses.
+const integrationRedisDB = 15
+
+func newTestRedis(t *testing.T) *redis.Client {
+	t.Helper()
 	addr := os.Getenv("LEDGER_TEST_REDIS_ADDR")
 	if addr == "" {
 		t.Skip("set LEDGER_TEST_REDIS_ADDR to run Redis cache integration tests")
 	}
-	f := newDatabaseFixture(t)
-	client := redis.NewClient(&redis.Options{Addr: addr, DialTimeout: time.Second, ReadTimeout: time.Second, WriteTimeout: time.Second})
+	client := redis.NewClient(&redis.Options{Addr: addr, DB: integrationRedisDB,
+		DialTimeout: time.Second, ReadTimeout: time.Second, WriteTimeout: time.Second})
 	t.Cleanup(func() { client.Close() })
-	ctx := context.Background()
-	if err := client.Ping(ctx).Err(); err != nil {
+	if err := client.Ping(context.Background()).Err(); err != nil {
 		t.Fatal(err)
 	}
+	return client
+}
+
+func cacheGeneration(t *testing.T, client *redis.Client) int64 {
+	t.Helper()
+	generation, err := client.Get(context.Background(), cache.GenerationKey).Int64()
+	if errors.Is(err, redis.Nil) {
+		return 0
+	}
+	if err != nil {
+		t.Fatal(err)
+	}
+	return generation
+}
+
+// cleanupReportKeys removes this test's report entries of every generation
+// after the test. The generation key is shared and stays.
+func cleanupReportKeys(t *testing.T, client *redis.Client, from, to string) {
+	t.Cleanup(func() {
+		ctx := context.Background()
+		keys := client.Scan(ctx, 0, "report:summary:"+from+":"+to+":g*", 100).Iterator()
+		for keys.Next(ctx) {
+			if err := client.Del(ctx, keys.Val()).Err(); err != nil {
+				t.Errorf("clean up own report cache key: %v", err)
+			}
+		}
+		if err := keys.Err(); err != nil {
+			t.Errorf("find own report cache keys: %v", err)
+		}
+	})
+}
+
+func TestRedisReportCacheTTLHitRefreshAndFallback(t *testing.T) {
+	client := newTestRedis(t)
+	addr := client.Options().Addr
+	f := newDatabaseFixture(t)
+	ctx := context.Background()
 	s := newSQLService(f.db, client)
 	want := seedReport(t, s)
-	key := "report:summary:" + want.From + ":" + want.To
+	cleanupReportKeys(t, client, want.From, want.To)
+	key := fmt.Sprintf("report:summary:%s:%s:g%d", want.From, want.To, cacheGeneration(t, client))
 	if exists, err := client.Exists(ctx, key).Result(); err != nil || exists != 0 {
 		t.Fatalf("test must own an unused random report key: exists=%d, err=%v", exists, err)
 	}
-	t.Cleanup(func() {
-		if err := client.Del(context.Background(), key).Err(); err != nil {
-			t.Errorf("clean up own report cache key: %v", err)
-		}
-	})
 	got, err := s.GetReportSummary(ctx, want.From, want.To)
 	if err != nil || !reflect.DeepEqual(got, want) {
 		t.Fatalf("cache miss report: got=%#v, err=%v", got, err)
@@ -393,6 +433,64 @@ func TestRedisReportCacheTTLHitRefreshAndFallback(t *testing.T) {
 	if err != nil || !reflect.DeepEqual(got, want) {
 		t.Fatalf("Redis outage should fall back to PostgreSQL: got=%#v, err=%v", got, err)
 	}
+}
+
+// Two services share PostgreSQL and Redis like two Ledger replicas: a write
+// through one moves the generation forward, and the other recalculates at once
+// instead of serving its cached sums until the TTL expires.
+func TestRedisReportCacheIsInvalidatedByWritesAcrossInstances(t *testing.T) {
+	client := newTestRedis(t)
+	f := newDatabaseFixture(t)
+	writer, reader := newSQLService(f.db, client), newSQLService(f.db, client)
+	want := seedReport(t, writer)
+	cleanupReportKeys(t, client, want.From, want.To)
+	ctx := context.Background()
+	report := func(stage string) {
+		t.Helper()
+		got, err := reader.GetReportSummary(ctx, want.From, want.To)
+		if err != nil || !reflect.DeepEqual(got, want) {
+			t.Fatalf("%s: report = %#v, %v; want %#v", stage, got, err, want)
+		}
+	}
+	report("first report")
+	// A direct change bypasses the service: only a recalculation can see it.
+	if _, err := f.db.Exec("UPDATE expenses SET amount = amount + 1 WHERE date = $1", want.From); err != nil {
+		t.Fatal(err)
+	}
+	report("cache hit")
+
+	generation := cacheGeneration(t, client)
+	if _, err := writer.CreateTransaction(ctx, ledger.Transaction{Amount: 0.5, Category: "beta", Date: want.To}); err != nil {
+		t.Fatal(err)
+	}
+	if got := cacheGeneration(t, client); got != generation+1 {
+		t.Fatalf("generation after an expense = %d, want %d", got, generation+1)
+	}
+	want.Total = 8.5
+	want.Categories = []domain.CategoryTotal{{Category: "alpha", Amount: 4.75}, {Category: "beta", Amount: 3.75}}
+	report("report right after an expense")
+
+	if _, err := writer.CreateTransaction(ctx, ledger.Transaction{Amount: 1, Category: "beta", Date: "2026-02-30"}); !errors.Is(err, service.ErrInvalidInput) {
+		t.Fatalf("invalid date: got %v, want ErrInvalidInput", err)
+	}
+	if got := cacheGeneration(t, client); got != generation+1 {
+		t.Fatalf("a rejected expense moved the generation to %d", got)
+	}
+
+	summary, err := writer.ImportTransactions(ctx, []ledger.Transaction{
+		{Amount: 1, Category: "gamma", Date: want.From},
+		{Amount: 2, Category: "gamma", Date: want.To},
+		{Amount: 1, Category: "gamma", Date: "not a date"},
+	}, 2)
+	if err != nil || summary.Accepted != 2 || summary.Rejected != 1 {
+		t.Fatalf("import = %+v, %v; want 2 accepted and 1 rejected", summary, err)
+	}
+	if got := cacheGeneration(t, client); got != generation+2 {
+		t.Fatalf("generation after an import = %d, want one move to %d", got, generation+2)
+	}
+	want.Total = 11.5
+	want.Categories = append(want.Categories, domain.CategoryTotal{Category: "gamma", Amount: 3})
+	report("report right after an import")
 }
 
 func newSQLService(db *sql.DB, client *redis.Client) service.ReportingService {

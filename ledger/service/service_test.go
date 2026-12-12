@@ -8,6 +8,7 @@ import (
 	"reflect"
 	"sort"
 	"strconv"
+	"strings"
 	"testing"
 
 	"github.com/skitchen1992/Ledger/ledger/domain"
@@ -142,7 +143,7 @@ func TestBudgetUsesExactAccumulatedDecimalsAndKeepsHistory(t *testing.T) {
 	}
 	var accepted []service.Transaction
 	for _, amount := range []float64{0.1, 0.2} {
-		saved, err := s.CreateTransaction(ctx, service.Transaction{ID: 99, Category: "food", Amount: amount})
+		saved, err := s.CreateTransaction(ctx, service.Transaction{ID: 99, Category: "food", Amount: amount, Date: "2026-11-01"})
 		if err != nil {
 			t.Fatalf("exact decimal boundary must be accepted: %v", err)
 		}
@@ -155,7 +156,7 @@ func TestBudgetUsesExactAccumulatedDecimalsAndKeepsHistory(t *testing.T) {
 		if err := s.SetBudget(ctx, service.Budget{Category: "food", Limit: limit}); err != nil {
 			t.Fatal(err)
 		}
-		saved, err := s.CreateTransaction(ctx, service.Transaction{Category: "food", Amount: 0.00000000000000001})
+		saved, err := s.CreateTransaction(ctx, service.Transaction{Category: "food", Amount: 0.00000000000000001, Date: "2026-11-01"})
 		if !errors.Is(err, service.ErrBudgetExceeded) || saved != (service.Transaction{}) {
 			t.Fatalf("limit %v must reject even a tiny excess without returning a record: saved=%#v, err=%v", limit, saved, err)
 		}
@@ -167,7 +168,7 @@ func TestBudgetUsesExactAccumulatedDecimalsAndKeepsHistory(t *testing.T) {
 	if err := s.SetBudget(ctx, service.Budget{Category: "food", Limit: 0.4}); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := s.CreateTransaction(ctx, service.Transaction{Category: "food", Amount: 0.1}); err != nil {
+	if _, err := s.CreateTransaction(ctx, service.Transaction{Category: "food", Amount: 0.1, Date: "2026-11-01"}); err != nil {
 		t.Fatalf("raising the budget should allow the new exact boundary: %v", err)
 	}
 }
@@ -180,8 +181,8 @@ func TestUnbudgetedCategoriesAndGatewayValuesRemainIndependent(t *testing.T) {
 		t.Fatal(err)
 	}
 	inputs := []service.Transaction{
-		{Category: "travel", Amount: math.MaxFloat64, Date: "whenever", Description: "preserved"},
-		{Category: "travel", Amount: math.SmallestNonzeroFloat64},
+		{Category: "travel", Amount: math.MaxFloat64, Date: "2026-11-05", Description: "preserved"},
+		{Category: "travel", Amount: math.SmallestNonzeroFloat64, Date: "2026-11-01"},
 		{Category: "food", Amount: 1, Date: "2026-11-06"},
 	}
 	want := make([]service.Transaction, 0, len(inputs))
@@ -210,15 +211,15 @@ func TestCreateTransactionFailuresPreserveStateAndDoNotReturnSavedRecord(t *test
 		configure func(*memoryRepositories)
 		wantError error
 	}{
-		{name: "validation", input: service.Transaction{Category: "food", Amount: 0}, wantError: service.ErrInvalidInput},
-		{name: "nonfinite", input: service.Transaction{Category: "food", Amount: math.Inf(1)}, wantError: service.ErrInvalidInput},
-		{name: "category", input: service.Transaction{Category: " \t", Amount: 1}, wantError: service.ErrInvalidInput},
-		{name: "budget", input: service.Transaction{Category: "food", Amount: 91}, wantError: service.ErrBudgetExceeded},
-		{name: "get budget", input: service.Transaction{Category: "food", Amount: 1}, configure: func(r *memoryRepositories) { r.getErr = failure }, wantError: failure},
-		{name: "sum expenses", input: service.Transaction{Category: "food", Amount: 1}, configure: func(r *memoryRepositories) { r.sumErr = failure }, wantError: failure},
-		{name: "insert", input: service.Transaction{Category: "food", Amount: 1}, configure: func(r *memoryRepositories) { r.insertErr = failure }, wantError: failure},
-		{name: "commit", input: service.Transaction{Category: "food", Amount: 1}, configure: func(r *memoryRepositories) { r.commitErr = failure }, wantError: failure},
-		{name: "query canceled", input: service.Transaction{Category: "food", Amount: 1}, configure: func(r *memoryRepositories) { r.getErr = context.Canceled }, wantError: context.Canceled},
+		{name: "validation", input: service.Transaction{Category: "food", Amount: 0, Date: "2026-11-01"}, wantError: service.ErrInvalidInput},
+		{name: "nonfinite", input: service.Transaction{Category: "food", Amount: math.Inf(1), Date: "2026-11-01"}, wantError: service.ErrInvalidInput},
+		{name: "category", input: service.Transaction{Category: " \t", Amount: 1, Date: "2026-11-01"}, wantError: service.ErrInvalidInput},
+		{name: "budget", input: service.Transaction{Category: "food", Amount: 91, Date: "2026-11-01"}, wantError: service.ErrBudgetExceeded},
+		{name: "get budget", input: service.Transaction{Category: "food", Amount: 1, Date: "2026-11-01"}, configure: func(r *memoryRepositories) { r.getErr = failure }, wantError: failure},
+		{name: "sum expenses", input: service.Transaction{Category: "food", Amount: 1, Date: "2026-11-01"}, configure: func(r *memoryRepositories) { r.sumErr = failure }, wantError: failure},
+		{name: "insert", input: service.Transaction{Category: "food", Amount: 1, Date: "2026-11-01"}, configure: func(r *memoryRepositories) { r.insertErr = failure }, wantError: failure},
+		{name: "commit", input: service.Transaction{Category: "food", Amount: 1, Date: "2026-11-01"}, configure: func(r *memoryRepositories) { r.commitErr = failure }, wantError: failure},
+		{name: "query canceled", input: service.Transaction{Category: "food", Amount: 1, Date: "2026-11-01"}, configure: func(r *memoryRepositories) { r.getErr = context.Canceled }, wantError: context.Canceled},
 	}
 	for _, test := range tests {
 		t.Run(test.name, func(t *testing.T) {
@@ -262,7 +263,7 @@ func TestBudgetUpdateFailuresKeepPreviousBudgetAndExpenses(t *testing.T) {
 		t.Run(test.name, func(t *testing.T) {
 			repositories := newRepositories()
 			originalBudget := service.Budget{Category: "food", Limit: 10}
-			originalExpense := service.Transaction{ID: 1, Category: "food", Amount: 5}
+			originalExpense := service.Transaction{ID: 1, Category: "food", Amount: 5, Date: "2026-11-01"}
 			repositories.budgets["food"] = originalBudget
 			repositories.expenses = []service.Transaction{originalExpense}
 			if test.configure != nil {
@@ -292,7 +293,7 @@ func TestCanceledContextAndReadFailuresAreNotSuccessfulResults(t *testing.T) {
 	if err := s.SetBudget(ctx, service.Budget{Category: "food", Limit: 10}); !errors.Is(err, context.Canceled) {
 		t.Fatalf("canceled budget write: %v", err)
 	}
-	saved, err := s.CreateTransaction(ctx, service.Transaction{Category: "food", Amount: 1})
+	saved, err := s.CreateTransaction(ctx, service.Transaction{Category: "food", Amount: 1, Date: "2026-11-01"})
 	if !errors.Is(err, context.Canceled) || saved != (service.Transaction{}) {
 		t.Fatalf("canceled expense write: saved=%#v, err=%v", saved, err)
 	}
@@ -370,3 +371,42 @@ func TestGatewayBudgetOrderDoesNotDependOnRepositoryCollation(t *testing.T) {
 		t.Fatalf("Gateway category order changed: got=%v err=%v", got, err)
 	}
 }
+
+func TestExportTransactionsCSVWritesHistoryAndReturnsFailures(t *testing.T) {
+	ctx := context.Background()
+	repositories := newRepositories()
+	s := service.New(repositories, repositories, repositories)
+	for _, tx := range []service.Transaction{
+		{Category: "food", Amount: 0.1, Description: "lunch, \"home\"", Date: "2026-11-02"},
+		{Category: "travel", Amount: math.MaxFloat64, Date: "2026-11-01"},
+	} {
+		if _, err := s.CreateTransaction(ctx, tx); err != nil {
+			t.Fatal(err)
+		}
+	}
+	var output strings.Builder
+	if err := s.ExportTransactionsCSV(ctx, &output); err != nil {
+		t.Fatal(err)
+	}
+	// Insertion order, RFC 4180 quoting, amounts without exponent.
+	want := "id,date,category,amount,description\n" +
+		"1,2026-11-02,food,0.1,\"lunch, \"\"home\"\"\"\n" +
+		"2,2026-11-01,travel," + strconv.FormatFloat(math.MaxFloat64, 'f', -1, 64) + ",\n"
+	if got := output.String(); got != want {
+		t.Errorf("CSV = %q, want %q", got, want)
+	}
+
+	writeErr := errors.New("disk full")
+	if err := s.ExportTransactionsCSV(ctx, failingWriter{err: writeErr}); !errors.Is(err, writeErr) {
+		t.Errorf("write failure = %v, want %v", err, writeErr)
+	}
+	repositories.listErr = errors.New("database unavailable")
+	output.Reset()
+	if err := s.ExportTransactionsCSV(ctx, &output); !errors.Is(err, repositories.listErr) || output.Len() != 0 {
+		t.Errorf("read failure = %v with output %q, want the error and no CSV", err, output.String())
+	}
+}
+
+type failingWriter struct{ err error }
+
+func (w failingWriter) Write([]byte) (int, error) { return 0, w.err }

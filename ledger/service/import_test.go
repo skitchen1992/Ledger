@@ -134,18 +134,19 @@ func TestImportWithOneWorkerAppliesCreateTransactionRulesInInputOrder(t *testing
 	}
 	input := []service.Transaction{
 		{Category: "food", Amount: 4, Description: "lunch", Date: "2026-11-01"},
-		{Category: "food", Amount: 0},
-		{Category: " \t", Amount: 5},
-		{Category: "food", Amount: 7},
-		{ID: 99, Category: "food", Amount: 6, Date: "any text"},
-		{Category: "travel", Amount: 1e6},
+		{Category: "food", Amount: 0, Date: "2026-11-01"},
+		{Category: " \t", Amount: 5, Date: "2026-11-01"},
+		{Category: "food", Amount: 7, Date: "2026-11-01"},
+		{ID: 99, Category: "food", Amount: 6, Date: "2026-11-02"},
+		{Category: "travel", Amount: 1e6, Date: "2026-11-01"},
+		{Category: "travel", Amount: 1, Date: "any text"},
 	}
 	summary, err := s.ImportTransactions(ctx, input, 1)
 	if err != nil {
 		t.Fatal(err)
 	}
-	if summary.Accepted != 3 || summary.Rejected != 3 {
-		t.Fatalf("summary counts = %d accepted, %d rejected; want 3 and 3", summary.Accepted, summary.Rejected)
+	if summary.Accepted != 3 || summary.Rejected != 4 {
+		t.Fatalf("summary counts = %d accepted, %d rejected; want 3 and 4", summary.Accepted, summary.Rejected)
 	}
 	wantErrors := []struct {
 		index   int
@@ -155,6 +156,7 @@ func TestImportWithOneWorkerAppliesCreateTransactionRulesInInputOrder(t *testing
 		{1, service.ErrInvalidInput, "transaction amount must be a positive finite number"},
 		{2, service.ErrInvalidInput, "transaction category must not be empty"},
 		{3, service.ErrBudgetExceeded, `category "food": budget exceeded`},
+		{6, service.ErrInvalidInput, "invalid input: date must be a valid YYYY-MM-DD"},
 	}
 	if len(summary.Errors) != len(wantErrors) {
 		t.Fatalf("errors = %+v, want %d entries", summary.Errors, len(wantErrors))
@@ -168,8 +170,8 @@ func TestImportWithOneWorkerAppliesCreateTransactionRulesInInputOrder(t *testing
 	history, err := s.ListTransactions(ctx)
 	want := []service.Transaction{
 		{ID: 1, Category: "food", Amount: 4, Description: "lunch", Date: "2026-11-01"},
-		{ID: 2, Category: "food", Amount: 6, Date: "any text"},
-		{ID: 3, Category: "travel", Amount: 1e6},
+		{ID: 2, Category: "food", Amount: 6, Date: "2026-11-02"},
+		{ID: 3, Category: "travel", Amount: 1e6, Date: "2026-11-01"},
 	}
 	if err != nil || !reflect.DeepEqual(history, want) {
 		t.Fatalf("history = %+v, err = %v; want only accepted elements in input order %+v", history, err, want)
@@ -188,10 +190,10 @@ func TestConcurrentImportKeepsBudgetAndCollectsEveryErrorOnce(t *testing.T) {
 	for i := 0; i < 60; i++ {
 		if i%6 == 0 {
 			invalid[i] = true
-			input = append(input, service.Transaction{Category: "food", Amount: -1})
+			input = append(input, service.Transaction{Category: "food", Amount: -1, Date: "2026-11-01"})
 			continue
 		}
-		input = append(input, service.Transaction{Category: "food", Amount: 0.5})
+		input = append(input, service.Transaction{Category: "food", Amount: 0.5, Date: "2026-11-01"})
 	}
 	summary, err := s.ImportTransactions(ctx, input, 8)
 	if err != nil {
@@ -238,7 +240,7 @@ func TestImportRunsRequestedNumberOfWorkersConcurrently(t *testing.T) {
 	s := service.New(repositories, repositories, repositories)
 	input := make([]service.Transaction, 6)
 	for i := range input {
-		input[i] = service.Transaction{Category: fmt.Sprintf("category-%d", i), Amount: 1}
+		input[i] = service.Transaction{Category: fmt.Sprintf("category-%d", i), Amount: 1, Date: "2026-11-01"}
 	}
 	outcome := runImport(context.Background(), s, input, 3)
 	g.waitStarted(t, 3)
@@ -291,11 +293,11 @@ func TestCanceledImportReturnsPartialSummaryAndStopsWorkers(t *testing.T) {
 			}
 			defer cancel()
 			input := []service.Transaction{
-				{Category: "fast", Amount: 1},
-				{Category: "fast", Amount: 0},
-				{Category: "slow", Amount: 1},
-				{Category: "fast", Amount: 2},
-				{Category: "fast", Amount: 3},
+				{Category: "fast", Amount: 1, Date: "2026-11-01"},
+				{Category: "fast", Amount: 0, Date: "2026-11-01"},
+				{Category: "slow", Amount: 1, Date: "2026-11-01"},
+				{Category: "fast", Amount: 2, Date: "2026-11-01"},
+				{Category: "fast", Amount: 3, Date: "2026-11-01"},
 			}
 			outcome := runImport(ctx, s, input, 1)
 			g.waitStarted(t, 1)
@@ -318,7 +320,7 @@ func TestCanceledImportReturnsPartialSummaryAndStopsWorkers(t *testing.T) {
 				t.Errorf("%d workers still inside the repository after return", active)
 			}
 			history, err := s.ListTransactions(context.Background())
-			if want := []service.Transaction{{ID: 1, Category: "fast", Amount: 1}}; err != nil || !reflect.DeepEqual(history, want) {
+			if want := []service.Transaction{{ID: 1, Category: "fast", Amount: 1, Date: "2026-11-01"}}; err != nil || !reflect.DeepEqual(history, want) {
 				t.Fatalf("history = %+v, err = %v; interrupted and unsent elements must not be stored", history, err)
 			}
 		})
@@ -332,7 +334,7 @@ func TestCanceledImportWaitsForEveryWorker(t *testing.T) {
 	s := service.New(repositories, repositories, repositories)
 	input := make([]service.Transaction, 10)
 	for i := range input {
-		input[i] = service.Transaction{Category: "food", Amount: 1}
+		input[i] = service.Transaction{Category: "food", Amount: 1, Date: "2026-11-01"}
 	}
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
@@ -356,7 +358,7 @@ func TestImportValidatesWorkersAndHandlesEmptyInput(t *testing.T) {
 		t.Run(fmt.Sprint(workers), func(t *testing.T) {
 			repositories := newConcurrentRepositories()
 			s := service.New(repositories, repositories, repositories)
-			summary, err := s.ImportTransactions(context.Background(), []service.Transaction{{Category: "food", Amount: 1}}, workers)
+			summary, err := s.ImportTransactions(context.Background(), []service.Transaction{{Category: "food", Amount: 1, Date: "2026-11-01"}}, workers)
 			if !errors.Is(err, service.ErrInvalidInput) || !reflect.DeepEqual(summary, service.ImportSummary{}) {
 				t.Fatalf("workers=%d: summary = %+v, err = %v; want ErrInvalidInput", workers, summary, err)
 			}
@@ -378,7 +380,7 @@ func TestImportReportsRepositoryFailuresPerElementWithoutRows(t *testing.T) {
 	repositories := newConcurrentRepositories()
 	repositories.insertErr = failure
 	s := service.New(repositories, repositories, repositories)
-	input := []service.Transaction{{Category: "food", Amount: 1}, {Category: "books", Amount: 2}, {Category: "food", Amount: 3}}
+	input := []service.Transaction{{Category: "food", Amount: 1, Date: "2026-11-01"}, {Category: "books", Amount: 2, Date: "2026-11-01"}, {Category: "food", Amount: 3, Date: "2026-11-01"}}
 	summary, err := s.ImportTransactions(context.Background(), input, 2)
 	if err != nil {
 		t.Fatalf("element failures must not fail the whole import: %v", err)

@@ -101,6 +101,10 @@ func (f *fakeLedger) ImportTransactions(ctx context.Context, request *ledgerv1.I
 	return reply[*ledgerv1.ImportTransactionsResponse](f.handle(ctx, "ImportTransactions", request))
 }
 
+func (f *fakeLedger) ExportTransactionsCSV(ctx context.Context, request *emptypb.Empty) (*ledgerv1.CSVFile, error) {
+	return reply[*ledgerv1.CSVFile](f.handle(ctx, "ExportTransactionsCSV", request))
+}
+
 // fakeAuth is a scripted Auth gRPC server; password and token rules are tested
 // with the real service in auth/internal/grpcapi.
 type fakeAuth struct {

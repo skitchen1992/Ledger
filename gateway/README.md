@@ -40,7 +40,8 @@ HTTP API на порту 8080 и gRPC-клиент Ledger и Auth. Gateway не 
 | `GET /api/transactions` | `ListTransactions` | `200`, массив в порядке добавления |
 | `POST /api/budgets` | `SetBudget` | `201` и бюджет |
 | `GET /api/budgets` | `ListBudgets` | `200`, массив по категории |
-| `GET /api/reports/summary?from=&to=` | `GetReportSummary` | `200`, объект «категория → сумма» |
+| `GET /api/reports/summary?from=&to=` | `GetReportSummary` | `200`, `{from, to, total, categories[{category, amount, limit?, budget_percent?}]}` |
+| `GET /api/transactions/export.csv` | `ExportTransactionsCSV` | `200`, `text/csv` с `Content-Disposition: attachment` |
 | `POST /api/transactions/bulk?workers=` | `ImportTransactions` | `200` и сводка |
 
 Все маршруты после `/api/auth/…` в таблице требуют `Authorization: Bearer <token>`;

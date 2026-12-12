@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"errors"
+	"fmt"
 	"log"
 	"math"
 	"math/big"
@@ -21,6 +22,15 @@ import (
 type reportRepositoryStub struct {
 	list func(context.Context, string, string) ([]string, error)
 	sum  func(context.Context, string, string, string) (*big.Rat, error)
+	// budgets is optional: without it the report has no budgets.
+	budgets func(context.Context) ([]domain.Budget, error)
+}
+
+func (r reportRepositoryStub) ListBudgets(ctx context.Context) ([]domain.Budget, error) {
+	if r.budgets == nil {
+		return nil, nil
+	}
+	return r.budgets(ctx)
 }
 
 func (r reportRepositoryStub) ListReportCategories(ctx context.Context, from, to string) ([]string, error) {
@@ -34,6 +44,13 @@ func (r reportRepositoryStub) SumReportCategory(ctx context.Context, category, f
 type reportCacheStub struct {
 	get func(context.Context, string) ([]byte, error)
 	set func(context.Context, string, []byte, time.Duration) error
+}
+
+// Generation is always 0: these tests do not write expenses.
+func (c reportCacheStub) Generation(context.Context) (int64, error) { return 0, nil }
+
+func (c reportCacheStub) NextGeneration(context.Context) (int64, error) {
+	return 0, errors.New("report tests do not write expenses")
 }
 
 func (c reportCacheStub) Get(ctx context.Context, key string) ([]byte, error) {
@@ -345,7 +362,7 @@ func TestReportCacheHitKeepsSummaryAndInvalidValuesFallBackToCalculation(t *test
 					}
 				},
 				set: func(_ context.Context, key string, data []byte, ttl time.Duration) error {
-					if key != "report:summary:2026-01-01:2026-01-31" || ttl != 30*time.Second {
+					if key != "report:summary:2026-01-01:2026-01-31:g0" || ttl != 30*time.Second {
 						t.Errorf("wrong report cache location/lifetime: key=%q, ttl=%s", key, ttl)
 					}
 					cached = append([]byte(nil), data...)
@@ -387,4 +404,119 @@ func TestReportDoesNotReturnNonJSONMonetaryTotals(t *testing.T) {
 			}
 		})
 	}
+}
+
+// The cache keeps only period sums; budgets are read on every call, so a
+// changed limit is visible on a cache hit and budgeted categories without
+// expenses appear with amount 0.
+func TestReportAddsCurrentBudgetsToCachedSums(t *testing.T) {
+	var cached []byte
+	foodLimit := 400.0
+	repo := reportRepositoryStub{
+		list: func(context.Context, string, string) ([]string, error) { return []string{"travel", "food"}, nil },
+		sum: func(_ context.Context, category, _, _ string) (*big.Rat, error) {
+			return map[string]*big.Rat{"food": big.NewRat(201, 2), "travel": big.NewRat(7, 1)}[category], nil
+		},
+		budgets: func(context.Context) ([]domain.Budget, error) {
+			return []domain.Budget{{Category: "books", Limit: 3}, {Category: "food", Limit: foodLimit}}, nil
+		},
+	}
+	cache := reportCacheStub{
+		get: func(context.Context, string) ([]byte, error) {
+			if cached == nil {
+				return nil, domain.ErrCacheMiss
+			}
+			return cached, nil
+		},
+		set: func(_ context.Context, _ string, data []byte, _ time.Duration) error {
+			cached = append([]byte(nil), data...)
+			return nil
+		},
+	}
+	s := service.NewReporting(service.New(nil, nil, nil), repo, cache)
+	report := func() service.ReportSummary {
+		t.Helper()
+		got, err := s.GetReportSummary(context.Background(), "2026-11-01", "2026-11-30")
+		if err != nil {
+			t.Fatal(err)
+		}
+		return got
+	}
+	limit := func(value float64) *float64 { return &value }
+	want := service.ReportSummary{From: "2026-11-01", To: "2026-11-30", Total: 107.5, Categories: []domain.CategoryTotal{
+		{Category: "books", Amount: 0, Limit: limit(3), BudgetPercent: limit(0)},
+		// 100.5 of 400 is 25.125%, rounded half away from zero.
+		{Category: "food", Amount: 100.5, Limit: limit(400), BudgetPercent: limit(25.13)},
+		{Category: "travel", Amount: 7},
+	}}
+	if got := report(); !reflect.DeepEqual(got, want) {
+		t.Fatalf("first report = %s, want %s", describeReport(got), describeReport(want))
+	}
+	if strings.Contains(string(cached), "limit") || strings.Contains(string(cached), "books") {
+		t.Errorf("cached value %s holds budgets, want period sums only", cached)
+	}
+	foodLimit = 201
+	want.Categories[1].Limit, want.Categories[1].BudgetPercent = limit(201), limit(50)
+	if got := report(); !reflect.DeepEqual(got, want) {
+		t.Fatalf("report after a budget change = %s, want %s", describeReport(got), describeReport(want))
+	}
+}
+
+func TestReportBudgetPercentIsExactAndRounded(t *testing.T) {
+	for _, tc := range []struct {
+		name        string
+		amount      *big.Rat
+		limit       float64
+		wantPercent float64
+	}{
+		{name: "third", amount: big.NewRat(1, 1), limit: 3, wantPercent: 33.33},
+		{name: "two thirds", amount: big.NewRat(2, 1), limit: 3, wantPercent: 66.67},
+		{name: "decimal sum equals limit", amount: big.NewRat(3, 10), limit: 0.3, wantPercent: 100},
+		{name: "over budget", amount: big.NewRat(150, 1), limit: 100, wantPercent: 150},
+		{name: "tiny share rounds up", amount: big.NewRat(5, 100000), limit: 1, wantPercent: 0.01},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			repo := reportRepositoryStub{
+				list: func(context.Context, string, string) ([]string, error) { return []string{"food"}, nil },
+				sum:  func(context.Context, string, string, string) (*big.Rat, error) { return tc.amount, nil },
+				budgets: func(context.Context) ([]domain.Budget, error) {
+					return []domain.Budget{{Category: "food", Limit: tc.limit}}, nil
+				},
+			}
+			got, err := service.NewReporting(service.New(nil, nil, nil), repo, nil).GetReportSummary(context.Background(), "2026-11-01", "2026-11-30")
+			if err != nil {
+				t.Fatal(err)
+			}
+			if percent := got.Categories[0].BudgetPercent; percent == nil || *percent != tc.wantPercent {
+				t.Errorf("budget percent = %s, want %v", describeReport(got), tc.wantPercent)
+			}
+		})
+	}
+}
+
+func TestReportBudgetReadFailureIsAnError(t *testing.T) {
+	budgetErr := errors.New("budgets unavailable")
+	repo := reportRepositoryStub{
+		list:    func(context.Context, string, string) ([]string, error) { return []string{"food"}, nil },
+		sum:     func(context.Context, string, string, string) (*big.Rat, error) { return big.NewRat(1, 1), nil },
+		budgets: func(context.Context) ([]domain.Budget, error) { return nil, budgetErr },
+	}
+	report, err := service.NewReporting(service.New(nil, nil, nil), repo, nil).GetReportSummary(context.Background(), "2026-11-01", "2026-11-30")
+	if !errors.Is(err, budgetErr) || report.Categories != nil {
+		t.Errorf("report = %+v, err = %v; want the budget read failure and no report", report, err)
+	}
+}
+
+func describeReport(report service.ReportSummary) string {
+	var text strings.Builder
+	for _, category := range report.Categories {
+		text.WriteString(category.Category)
+		if category.Limit != nil {
+			fmt.Fprintf(&text, "(%v/%v=%v%%)", category.Amount, *category.Limit, *category.BudgetPercent)
+		} else {
+			fmt.Fprintf(&text, "(%v)", category.Amount)
+		}
+		text.WriteString(" ")
+	}
+	return fmt.Sprintf("total=%v %s", report.Total, text.String())
 }
