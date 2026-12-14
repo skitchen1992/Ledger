@@ -28,10 +28,11 @@ BIN_DIR := bin
 
 .DEFAULT_GOAL := help
 .PHONY: help build test vet proto proto-tools db-up migrate-up migrate-down migrate-down-auth \
-	migrate-status compose-up compose-down logs ps run-ledger run-auth run-gateway
+	migrate-status compose-up compose-down logs ps run-ledger run-auth run-gateway \
+	tunnel-up tunnel-url tunnel-down sheets-test
 
 help: ## Список целей
-	@grep -E '^[a-z-]+:.*## ' $(MAKEFILE_LIST) | awk 'BEGIN {FS = ":.*## "}; {printf "  %-15s %s\n", $$1, $$2}'
+	@grep -hE '^[a-z-]+:.*## ' $(MAKEFILE_LIST) | awk 'BEGIN {FS = ":.*## "}; {printf "  %-15s %s\n", $$1, $$2}'
 
 build: ## Собрать бинари bin/ledger, bin/ledger-http, bin/auth и bin/gateway
 	mkdir -p $(BIN_DIR)
@@ -93,8 +94,36 @@ migrate-status: db-up ## Показать состояние миграций Le
 compose-up: ## Собрать и поднять db + redis + миграции + ledger + auth + gateway, дождаться healthcheck
 	$(COMPOSE) up -d --build --wait
 
-compose-down: ## Остановить и удалить контейнеры (том с данными сохраняется)
-	$(COMPOSE) down
+compose-down: ## Остановить и удалить контейнеры, включая туннель (том с данными сохраняется)
+	$(COMPOSE) --profile tunnel down
+
+# Адрес из лога cloudflared; контейнер пересоздаётся при каждом tunnel-up,
+# поэтому в логе только текущий адрес.
+TUNNEL_URL = $(COMPOSE) --profile tunnel logs tunnel 2>/dev/null | grep -Eo 'https://[a-z0-9-]+\.trycloudflare\.com' | tail -n 1
+
+tunnel-up: ## Открыть временный публичный HTTPS-адрес Gateway (Cloudflare) и вывести его
+	$(COMPOSE) --profile tunnel rm --stop --force tunnel
+	$(COMPOSE) --profile tunnel up -d tunnel
+	@for attempt in $$(seq 1 30); do \
+		url=$$($(TUNNEL_URL)); \
+		if [ -n "$$url" ]; then echo "Публичный адрес Gateway: $$url"; exit 0; fi; \
+		if [ -z "$$($(COMPOSE) --profile tunnel ps --status running -q tunnel)" ]; then \
+			echo "cloudflared завершился без адреса:" >&2; \
+			$(COMPOSE) --profile tunnel logs --no-log-prefix tunnel 2>&1 | tail -n 2 >&2; exit 1; \
+		fi; \
+		sleep 1; \
+	done; \
+	echo "cloudflared не сообщил адрес за 30 с: $(COMPOSE) --profile tunnel logs tunnel" >&2; exit 1
+
+tunnel-url: ## Показать текущий публичный адрес Gateway
+	@url=$$($(TUNNEL_URL)); \
+	if [ -n "$$url" ]; then echo "$$url"; else echo "Туннель не запущен: make tunnel-up" >&2; exit 1; fi
+
+tunnel-down: ## Закрыть публичный адрес Gateway (остановить и удалить контейнер туннеля)
+	$(COMPOSE) --profile tunnel rm --stop --force tunnel
+
+sheets-test: ## Тесты Apps Script из sheets/ в Node.js (живые — при LEDGER_SHEETS_TEST_URL)
+	node --test sheets/test/code.test.js
 
 logs: ## Поток логов gateway, ledger, auth, db и redis
 	$(COMPOSE) logs -f --tail=100 gateway ledger auth db redis

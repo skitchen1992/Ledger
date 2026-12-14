@@ -120,6 +120,21 @@ services:
       start_interval: 1s
     restart: unless-stopped
 
+  # Временный публичный HTTPS-адрес Gateway для Google Apps Script: Cloudflare
+  # quick tunnel без учётной записи (https://….trycloudflare.com, адрес новый
+  # при каждом запуске, без гарантии доступности). По умолчанию не запускается:
+  # make tunnel-up / make tunnel-down. Пока туннель открыт, API доступен из интернета.
+  # Протокол HTTP/2 (TCP): QUIC (UDP 7844) часто закрыт, и тогда подключение
+  # больше минуты ждёт автоматического отката на HTTP/2.
+  tunnel:
+    image: cloudflare/cloudflared:2026.12.0
+    profiles: ["tunnel"]
+    command: ["tunnel", "--no-autoupdate", "--protocol", "http2", "--url", "http://gateway:8080"]
+    depends_on:
+      gateway:
+        condition: service_healthy
+    restart: "no"
+
   # Кеш отчётов Ledger. Порт на 127.0.0.1 — для make run-ledger, HTTP Ledger
   # (cmd/ledger-http) на хосте и интеграционных тестов.
   redis:

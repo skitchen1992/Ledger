@@ -22,6 +22,9 @@ gofmt -l .
 (cd auth && go test ./... && go vet ./...)
 ```
 
+После изменения `sheets/` выполните `make sheets-test`, а при работающем стенде —
+`LEDGER_SHEETS_TEST_URL=http://localhost:8080 make sheets-test`.
+
 Вывод `gofmt -l .` должен быть пустым; перечисленные файлы отформатируйте через
 `gofmt -w`. Те же проверки выполняют `make vet` и `make test`. Сервисы имеют
 отдельные `go.mod`; корневого модуля нет.

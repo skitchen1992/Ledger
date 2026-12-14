@@ -116,8 +116,28 @@ PostgreSQL через `database/sql` и pgx, `golang.org/x/crypto/bcrypt`
 - Конфигурация задаётся только переменными окружения (шаблон `.env.example`).
   `JWT_SECRET` не имеет значения по умолчанию ни в коде, ни в Compose.
   `docker-compose.yml` разворачивает `db`, `redis`, одноразовые `migrate`
-  и `auth-migrate`, `ledger`, `auth` и `gateway`; `Makefile` содержит цели сборки, тестов, генерации,
-  миграций и управления стендом для всех модулей.
+  и `auth-migrate`, `ledger`, `auth` и `gateway`; сервис `tunnel` (профиль `tunnel`,
+  образ `cloudflare/cloudflared` закреплённой версии, quick tunnel к `gateway:8080`
+  по `--protocol http2`) запускается только `make tunnel-up` и открывает API
+  в интернет; `make tunnel-up` при выходе cloudflared без адреса сразу показывает
+  его ошибку. `Makefile` содержит
+  цели сборки, тестов (включая `sheets-test`), генерации, миграций, управления стендом
+  и туннелем для всех модулей.
+- `sheets/` — интерфейс в Google Таблице: `Code.gs` (Apps Script V8) и манифест
+  `appsscript.json` с минимальными правами (`spreadsheets.currentonly`,
+  `script.container.ui`, `script.external_request`, `script.scriptapp`). Скрипт —
+  только клиент публичного HTTP API Gateway: вход `POST /api/auth/login` (и по флажку
+  регистрация), запись `POST /api/budgets` и `POST /api/transactions`, чтение
+  `GET /api/reports/summary` и `GET /api/transactions/export.csv`. Бизнес-правил,
+  проверки бюджета и форматов в нём нет, кроме разбора ячеек даты и суммы;
+  проверяет Ledger. Адрес и токен хранятся в свойствах пользователя, пароль — нет;
+  `http://` принимается только для `localhost`. Статус строки пишет только скрипт:
+  `✓` сохранено, `✗` точно не сохранено и отправляется снова, `?` исход неизвестен
+  (500, 504, 524, обрыв связи) и не повторяется без очистки статуса, `⚠`
+  отправленная трата изменена в листе. Автоотправка — устанавливаемый триггер
+  правки `onLedgerEdit` (имя не `onEdit`, чтобы не сработал простой триггер без прав);
+  запись строк идёт под document lock. Текст из Ledger, начинающийся с `=`, `+`,
+  `-` или `@`, записывается в ячейку как текст, а не формула.
 - `ledger/budgets.json` — пример для прежнего `LoadBudgets(io.Reader)`.
   Запуск нового HTTP-сервиса его не читает.
 
